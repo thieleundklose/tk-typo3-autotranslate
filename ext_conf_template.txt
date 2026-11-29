@@ -1,7 +1,7 @@
-# cat=general; type=string; label=Additional supported record tables: Comma separated list of supported TCA record tables e.g.: tx_news_domain_model_news. For TYPO3 < v13 do not forget to extend Custom Tables Documentation/Configuration/ExtensionConfiguration/Readme.md
+# cat=general; type=string; label=Additional supported record tables: Comma separated list of independently translated TCA record tables with their own target languages and exclusion option, e.g.: tx_news_domain_model_news. A table may also be listed in additionalReferenceTables. For TYPO3 < v13 do not forget to extend Custom Tables Documentation/Configuration/ExtensionConfiguration/Readme.md
 additionalTables =
 
-# cat=general; type=string; label=Additional supported relation tables: Comma separated list of supported inline/reference child tables e.g.: sys_file_reference, tx_mask_items. For TYPO3 < v13 do not forget to extend Custom Tables Documentation/Configuration/ExtensionConfiguration/Readme.md
+# cat=general; type=string; label=Additional supported relation tables: Comma separated list of child tables translated through their parent in its target language, e.g.: sys_file_reference, tx_mask_items. Reference-only tables have no independent target-language or exclusion controls. For TYPO3 < v13 do not forget to extend Custom Tables Documentation/Configuration/ExtensionConfiguration/Readme.md
 additionalReferenceTables = sys_file_reference
 
 # cat=general/O; type=string; label=DeepL API Key
