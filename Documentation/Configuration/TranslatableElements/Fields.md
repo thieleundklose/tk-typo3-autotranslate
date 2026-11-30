@@ -6,7 +6,7 @@ The service reads possible fields from the TCA and suggests them. The fields mus
 
 ## Translated page slugs
 
-The `slug` field is not a DeepL text field. AutoTranslate generates it from the translated page title using TYPO3's slug configuration. Enable **Update source and translated page slugs when their titles change** in the site configuration: changing a source page's slug generator field such as `title` regenerates its slug even when that page has no `autotranslate_languages` selected. A batch translation of the page title also regenerates the source slug. When automatic translation runs, AutoTranslate regenerates the translated slug after translating the title. This can replace manually customized slugs. AutoTranslate saves new slugs through TYPO3's DataHandler; when EXT:redirects is installed and `autoUpdateSlugs` is enabled, TYPO3 also updates subpage paths in the same language. This setting defaults to `true`: in TYPO3 13/14 with site sets its key is `redirects.autoUpdateSlugs` in `config/sites/<site>/settings.yaml`; in TYPO3 12 legacy site configuration it is `settings.redirects.autoUpdateSlugs` in `config.yaml`.
+AutoTranslate generates the `slug` from the translated page title using TYPO3's slug configuration. Enable **Update source and translated page slugs when their titles change** in the site configuration: changing a source page's slug generator field such as `title` regenerates its slug even when that page has no `autotranslate_languages` selected. A batch translation of the page title also regenerates the source slug. When automatic translation runs, AutoTranslate regenerates the translated slug after translating the title. This can replace manually customized slugs. AutoTranslate saves new slugs through TYPO3's DataHandler; when EXT:redirects is installed and `autoUpdateSlugs` is enabled, TYPO3 also updates subpage paths in the same language. This setting defaults to `true`: in TYPO3 13/14 with site sets its key is `redirects.autoUpdateSlugs` in `config/sites/<site>/settings.yaml`; in TYPO3 12 legacy site configuration it is `settings.redirects.autoUpdateSlugs` in `config.yaml`.
 
 The command regenerates slugs for the selected default-language pages from their current titles, then repairs obsolete parent paths in existing translations. This also replaces manually customized default-language slugs. No content is translated again:
 
@@ -28,7 +28,7 @@ Inside configured FlexForm columns, AutoTranslate translates FlexForm child fiel
 - `input`
 - `text`
 
-Rich text FlexForm fields are supported when the child field config enables richtext, for example with `enableRichtext = 1`. These values are sent to DeepL with HTML handling enabled.
+Rich text FlexForm fields are supported when the child field config enables richtext, for example with `enableRichtext = 1`. AutoTranslate sends these values to the provider with HTML handling enabled.
 
 Non-text FlexForm child fields are skipped, including checkboxes, select fields, numeric fields and link fields such as `renderType = inputLink` or `softref = typolink`.
 

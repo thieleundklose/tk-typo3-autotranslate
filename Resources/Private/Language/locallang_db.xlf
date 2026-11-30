@@ -22,7 +22,7 @@
 				<source>Translate file metadata automatically to selected languages</source>
 			</trans-unit>
 			<trans-unit id="file_metadata.autotranslate_languages.description" xml:space="preserve">
-				<source>Languages are loaded from the AutoTranslate extension setting "File metadata DeepL language mapping". Configure the source language as 0=CODE and target languages as languageUid=CODE.</source>
+				<source>Languages are loaded from the AutoTranslate extension setting "File metadata language mapping". Configure the source language as 0=CODE and target languages as languageUid=CODE.</source>
 			</trans-unit>
 			<trans-unit id="file_metadata.autotranslate_last" xml:space="preserve">
 				<source>Last execution of file metadata autotranslation</source>
