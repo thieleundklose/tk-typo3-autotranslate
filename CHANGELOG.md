@@ -4,6 +4,7 @@
 
 ### Fixes
 - Processed parent records before their inline children so newly localized children receive a full translation and stay linked to the translated parent. Tables configured in both `additionalTables` and `additionalReferenceTables` now translate each field at most once per target language in the same run ([Issue #170](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/170)).
+- Inline translation now respects the parent table and match fields from TCA. This prevents records from another parent table or inline field from being translated or reassigned with the current parent.
 
 ### Documentation
 - Clarified how `additionalTables` and `additionalReferenceTables` work together, including target languages, exclusion settings, and inline children that are not submitted when saving the parent.

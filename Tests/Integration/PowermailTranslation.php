@@ -76,6 +76,15 @@ $GLOBALS['TYPO3_CONF_VARS']['SYS']['Objects'][Translator::class]['className'] = 
 $config = &$GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate'];
 $config['additionalTables'] = implode(',', [$formTable, $pageTable, $fieldTable]);
 $config['additionalReferenceTables'] = implode(',', ['sys_file_reference', $pageTable, $fieldTable]);
+$foreignRelationModes = ['foreign-table-field', 'foreign-match-fields'];
+$relationFilter = [];
+if ($mode === 'foreign-table-field') {
+    $GLOBALS['TCA'][$formTable]['columns']['pages']['config']['foreign_table_field'] = 'css';
+    $relationFilter = ['css' => 'pages'];
+} elseif ($mode === 'foreign-match-fields') {
+    $GLOBALS['TCA'][$formTable]['columns']['pages']['config']['foreign_match_fields'] = ['css' => 'main'];
+    $relationFilter = ['css' => 'other'];
+}
 if ($mode === 'reference') {
     $config['additionalTables'] = $formTable;
 } elseif (in_array($mode, ['main', 'main-existing'], true)) {
@@ -119,11 +128,19 @@ try {
     }
     $handler = GU::makeInstance(DataHandler::class);
     $handler->start($map, []);
-    if (in_array($mode, ['existing', 'collapsed', 'main-existing'], true)) {
+    if (in_array($mode, array_merge(['existing', 'collapsed', 'main-existing'], $foreignRelationModes), true)) {
         TranslationHook::runWithSuspendedHook(static function () use ($handler): void {
             $handler->process_datamap();
         });
         $ids = $handler->substNEWwithIDs;
+        if ($relationFilter !== []) {
+            $connection->insert($pageTable, $relationFilter + [
+                'pid' => $pageId,
+                'form' => $ids['NEWform'],
+                'title' => 'Unrelated page',
+            ]);
+            $unrelatedUid = (int)$connection->lastInsertId();
+        }
         $handler = GU::makeInstance(DataHandler::class);
         $map = [$formTable => [$ids['NEWform'] => ['title' => 'Probe form']]];
         if ($mode !== 'collapsed') {
@@ -141,6 +158,11 @@ try {
     $page = Records::getRecordTranslation($pageTable, $pageUid, 1);
     check($handler->errorLog === [], 'DataHandler errors: ' . json_encode($handler->errorLog));
     check($form && $page && (int)$page['form'] === (int)$form['uid'], 'Broken parent relation');
+    if (isset($unrelatedUid)) {
+        check(Records::getRecordTranslation($pageTable, $unrelatedUid, 1) === null, 'Unrelated child was translated');
+        $expectedRelationValue = $mode === 'foreign-table-field' ? $formTable : 'main';
+        check($page['css'] === $expectedRelationValue, 'Translated child lost its relation discriminator');
+    }
     $expected = $mode === 'excluded' ? 1 : (in_array($mode, ['nested', 'languages', 'disjoint'], true) ? 3 : 2);
     check(count(ProbeTranslator::$calls) === $expected, 'Unexpected calls: ' . json_encode(ProbeTranslator::$calls));
     check(count(array_unique(ProbeTranslator::$calls)) === $expected, 'Duplicate field translations');

@@ -428,6 +428,11 @@ class Translator implements LoggerAwareInterface
                     continue;
                 }
 
+                $config = $GLOBALS['TCA'][$table]['columns'][$referenceColumn]['config'];
+                $localizedRelation = $config['type'] === 'inline'
+                    ? TranslationHelper::inlineRelationFields($config, $table, $localizedUid)
+                    : [$foreignField => $localizedUid];
+
                 foreach ($this->getReferenceUidsForTranslation($table, $recordUid, $referenceTable, $referenceColumn) as $referenceUid) {
                     if (!$this->shouldProcessReferenceColumn($changedFields, $referenceColumn, $referenceTable, (int)$referenceUid, $parentObject)) {
                         continue;
@@ -437,8 +442,7 @@ class Translator implements LoggerAwareInterface
                         $referenceTable,
                         (int)$referenceUid,
                         $targetLanguageUid,
-                        $foreignField,
-                        $localizedUid,
+                        $localizedRelation,
                         $translateMode,
                         $table,
                         $recordUid
@@ -672,8 +676,7 @@ class Translator implements LoggerAwareInterface
         string $referenceTable,
         int $referenceUid,
         int $targetLanguageUid,
-        string $foreignField,
-        int $localizedParentUid,
+        array $localizedRelation,
         string $translateMode,
         string $parentTable,
         int $parentUid
@@ -684,8 +687,7 @@ class Translator implements LoggerAwareInterface
                 $referenceTable,
                 $referenceUid,
                 $targetLanguageUid,
-                $foreignField,
-                $localizedParentUid
+                $localizedRelation
             );
         }
 
@@ -713,8 +715,7 @@ class Translator implements LoggerAwareInterface
                         $referenceTable,
                         $referenceUid,
                         $targetLanguageUid,
-                        $foreignField,
-                        $localizedParentUid
+                        $localizedRelation
                     );
                 }
                 if (!empty($referenceTranslation)) {
@@ -742,8 +743,7 @@ class Translator implements LoggerAwareInterface
             $this->buildInlineReferenceLocalizationUpdateFields(
                 $referenceTable,
                 $referenceUid,
-                $foreignField,
-                $localizedParentUid,
+                $localizedRelation,
                 $isNewLocalization
             )
         );
@@ -755,8 +755,7 @@ class Translator implements LoggerAwareInterface
         string $referenceTable,
         int $referenceUid,
         int $targetLanguageUid,
-        string $foreignField,
-        int $localizedParentUid
+        array $localizedRelation
     ): ?array {
         $sourceRecord = Records::getRecord($referenceTable, $referenceUid);
         if (!is_array($sourceRecord)) {
@@ -764,10 +763,7 @@ class Translator implements LoggerAwareInterface
         }
 
         $columns = $GLOBALS['TCA'][$referenceTable]['columns'] ?? [];
-        $constraints = [
-            'sys_language_uid' => $targetLanguageUid,
-            $foreignField => $localizedParentUid,
-        ];
+        $constraints = ['sys_language_uid' => $targetLanguageUid] + $localizedRelation;
 
         $ctrl = $GLOBALS['TCA'][$referenceTable]['ctrl'] ?? [];
         $parentField = $ctrl['transOrigPointerField'] ?? null;
@@ -778,10 +774,10 @@ class Translator implements LoggerAwareInterface
         if (isset($columns['deleted'])) {
             $constraints['deleted'] = 0;
         }
-        if (isset($columns['parenttable']) && isset($sourceRecord['parenttable'])) {
+        if (!isset($constraints['parenttable']) && isset($columns['parenttable'], $sourceRecord['parenttable'])) {
             $constraints['parenttable'] = $sourceRecord['parenttable'];
         }
-        if (isset($columns['sorting']) && isset($sourceRecord['sorting'])) {
+        if (!isset($constraints['sorting']) && isset($columns['sorting'], $sourceRecord['sorting'])) {
             $constraints['sorting'] = $sourceRecord['sorting'];
         }
 
@@ -797,13 +793,10 @@ class Translator implements LoggerAwareInterface
     private function buildInlineReferenceLocalizationUpdateFields(
         string $referenceTable,
         int $referenceUid,
-        string $foreignField,
-        int $localizedParentUid,
+        array $localizedRelation,
         bool $isNewLocalization
     ): array {
-        $fields = [
-            $foreignField => $localizedParentUid,
-        ];
+        $fields = $localizedRelation;
 
         $ctrl = $GLOBALS['TCA'][$referenceTable]['ctrl'] ?? [];
         $parentField = $ctrl['transOrigPointerField'] ?? null;
@@ -819,7 +812,7 @@ class Translator implements LoggerAwareInterface
         // Only mirror the source visibility onto a freshly created localization, and
         // never force it visible when the source record has meanwhile disappeared.
         $disabledField = $ctrl['enablecolumns']['disabled'] ?? 'hidden';
-        if ($isNewLocalization && isset($GLOBALS['TCA'][$referenceTable]['columns'][$disabledField])) {
+        if ($isNewLocalization && !isset($fields[$disabledField]) && isset($GLOBALS['TCA'][$referenceTable]['columns'][$disabledField])) {
             $disabledValue = Records::getRecord($referenceTable, $referenceUid, $disabledField);
             if ($disabledValue !== null) {
                 $fields[$disabledField] = (int)$disabledValue;
@@ -1265,13 +1258,13 @@ class Translator implements LoggerAwareInterface
 
     private function getReferenceUidsForTranslation(string $table, int $recordUid, string $referenceTable, string $referenceColumn): array
     {
-        $type = $GLOBALS['TCA'][$table]['columns'][$referenceColumn]['config']['type'] ?? null;
+        $config = $GLOBALS['TCA'][$table]['columns'][$referenceColumn]['config'] ?? [];
         $foreignField = $this->getForeignFieldForReferenceColumn($table, $referenceColumn, $referenceTable);
         if ($foreignField === null) {
             return [];
         }
 
-        switch ($type) {
+        switch ($config['type'] ?? null) {
             case 'file':
                 return Records::getRecords($referenceTable, 'uid', [
                     "{$foreignField} = " . $recordUid,
@@ -1281,17 +1274,8 @@ class Translator implements LoggerAwareInterface
                     "fieldname = '{$referenceColumn}'",
                 ]);
             case 'inline':
-                $constraints = [
-                    "{$foreignField} = " . $recordUid,
-                    "deleted = 0",
-                    "sys_language_uid = 0",
-                ];
-
-                if (isset($GLOBALS['TCA'][$referenceTable]['columns']['fieldname'])) {
-                    $constraints[] = "fieldname = '{$referenceColumn}'";
-                }
-
-                return Records::getRecords($referenceTable, 'uid', $constraints);
+                $relationFields = TranslationHelper::inlineRelationFields($config, $table, $recordUid);
+                return Records::getRecords($referenceTable, 'uid', ['deleted = 0', 'sys_language_uid = 0'], $relationFields);
         }
 
         return [];
