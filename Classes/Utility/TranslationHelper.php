@@ -268,6 +268,31 @@ class TranslationHelper
     }
 
     /**
+     * Equality fields that identify a child for a TCA inline relation with a foreign field.
+     *
+     * @return array<string, int|string>
+     */
+    public static function inlineRelationFields(array $config, string $parentTable, int $parentUid): array
+    {
+        $fields = is_array($config['foreign_match_fields'] ?? null) ? $config['foreign_match_fields'] : [];
+        $fields[$config['foreign_field']] = $parentUid;
+        if (!empty($config['foreign_table_field'])) {
+            $fields[$config['foreign_table_field']] = $parentTable;
+        }
+        return $fields;
+    }
+
+    public static function matchesInlineRelation(array $record, array $relationFields): bool
+    {
+        foreach ($relationFields as $field => $value) {
+            if (!isset($record[$field]) || (string)$record[$field] !== (string)$value) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * Receive possible file references which should be translated.
      *
      * @param int $pageId

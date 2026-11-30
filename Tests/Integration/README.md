@@ -20,6 +20,8 @@ TRANSLATION_TEST_MODE=both php packages/autotranslate_v2/Tests/Integration/Power
 ```
 
 Repeat for `excluded`, `reference`, `existing`, `collapsed`, `main`, `main-existing`, `nested`, `languages`, and `disjoint`.
+The `foreign-table-field` and `foreign-match-fields` cases check that only children
+of the configured inline relation are translated and linked to the translated parent.
 `TYPO3_TEST_ROOT` and `TRANSLATION_TEST_PID` override the installation path and PID.
 The test alters table-role configuration only in its own PHP process.
 

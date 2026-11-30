@@ -258,8 +258,11 @@ class DataHandler implements SingletonInterface
                 if (($config['type'] ?? '') !== 'inline' || empty($config['foreign_field'])) {
                     continue;
                 }
+                $relationFields = TranslationHelper::inlineRelationFields($config, $table, $uid);
                 foreach ($items as $childKey => [$childTable]) {
-                    if ($childTable === ($config['foreign_table'] ?? '') && (int)($sourceRecords[$childKey][$config['foreign_field']] ?? 0) === $uid) {
+                    if ($childTable === ($config['foreign_table'] ?? '')
+                        && TranslationHelper::matchesInlineRelation($sourceRecords[$childKey], $relationFields)
+                    ) {
                         $parents[$childKey][] = $parentKey;
                     }
                 }
