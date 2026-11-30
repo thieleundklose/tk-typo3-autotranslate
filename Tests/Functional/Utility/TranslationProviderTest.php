@@ -1,0 +1,145 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ThieleUndKlose\Autotranslate\Tests\Functional\Utility;
+
+use Symfony\Component\DependencyInjection\Container;
+use ThieleUndKlose\Autotranslate\Service\FileMetadataTranslationService;
+use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
+use ThieleUndKlose\Autotranslate\Translation\TranslatedText;
+use ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface;
+use ThieleUndKlose\Autotranslate\Utility\Records;
+use ThieleUndKlose\Autotranslate\Utility\Translator;
+use TYPO3\CMS\Backend\Configuration\SiteTcaConfiguration;
+use TYPO3\CMS\Core\Configuration\SiteConfiguration;
+use TYPO3\CMS\Core\Configuration\SiteWriter;
+use TYPO3\CMS\Core\Localization\LanguageServiceFactory;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
+use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
+
+final class TranslationProviderTest extends FunctionalTestCase
+{
+    protected array $coreExtensionsToLoad = ['backend', 'frontend'];
+    protected array $testExtensionsToLoad = ['thieleundklose/autotranslate'];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $container = GeneralUtility::getContainer();
+        self::assertInstanceOf(Container::class, $container);
+        $container->set(DemoTranslationProvider::class, new DemoTranslationProvider());
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['translationProviderClass'] = DemoTranslationProvider::class;
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['apiKey'] = '';
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['caching'] = '1';
+    }
+
+    public function testConfiguredProviderPopulatesSiteLanguagesWithoutADeepLKey(): void
+    {
+        $columns = (new SiteTcaConfiguration())->getTca()['site_language']['columns'];
+        $getValues = static fn (array $items): array => array_map(
+            static fn (array $item): string => $item['value'] ?? $item[1] ?? '',
+            $items
+        );
+
+        self::assertContains('EN', $getValues($columns['deeplSourceLang']['config']['items']));
+        self::assertContains('DE', $getValues($columns['deeplTargetLang']['config']['items']));
+    }
+
+    public function testConfiguredProviderTranslatesAndStoresPlainTextAndRichText(): void
+    {
+        $this->importCSVDataSet(__DIR__ . '/../Fixtures/Database/pages.csv');
+        $siteWriter = class_exists(SiteWriter::class) ? SiteWriter::class : SiteConfiguration::class;
+        GeneralUtility::makeInstance($siteWriter)->write('provider-test', [
+            'rootPageId' => 1,
+            'base' => 'https://example.test/',
+            'autotranslateTtContentEnabled' => true,
+            'autotranslateTtContentTextfields' => 'header,bodytext',
+            'languages' => [
+                ['title' => 'English', 'enabled' => true, 'languageId' => 0, 'base' => '/', 'locale' => 'en_US.UTF-8', 'deeplSourceLang' => 'EN'],
+                ['title' => 'German', 'enabled' => true, 'languageId' => 1, 'base' => '/de/', 'locale' => 'de_DE.UTF-8', 'deeplTargetLang' => 'DE'],
+            ],
+        ]);
+        $this->getConnectionPool()->getConnectionForTable('be_users')->insert('be_users', [
+            'uid' => 1,
+            'username' => 'admin',
+            'admin' => 1,
+        ]);
+        $this->setUpBackendUser(1);
+        $GLOBALS['LANG'] = GeneralUtility::makeInstance(LanguageServiceFactory::class)
+            ->createFromUserPreferences($GLOBALS['BE_USER']);
+        $this->getConnectionPool()->getConnectionForTable('tt_content')->insert('tt_content', [
+            'uid' => 3,
+            'pid' => 2,
+            'CType' => 'text',
+            'header' => 'Welcome',
+            'bodytext' => '<p><a href="https://example.test/">Welcome</a></p>',
+        ]);
+
+        $result = GeneralUtility::makeInstance(Translator::class, 2)->translateWithResult('tt_content', 3, null, '1');
+        self::assertSame(2, $result->getTranslatedFieldCount(), $result->getErrorSummary());
+        $translated = Records::getRecordTranslation('tt_content', 3, 1);
+        self::assertSame('Hallo', $translated['header']);
+        self::assertSame('<p><a href="https://example.test/">Willkommen</a></p>', $translated['bodytext']);
+    }
+
+    public function testConfiguredProviderUpdatesFileMetadataWithoutADeepLKey(): void
+    {
+        $configuration = &$GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate'];
+        $configuration['enableFileMetadataTranslation'] = '1';
+        $configuration['fileMetadataLanguageMapping'] = '0=EN,1=DE';
+        $configuration['fileMetadataFields'] = 'title';
+        $metadata = $this->getConnectionPool()->getConnectionForTable('sys_file_metadata');
+        $metadata->insert('sys_file_metadata', ['uid' => 1, 'title' => 'Welcome', 'autotranslate_languages' => '1']);
+        $metadata->insert('sys_file_metadata', ['uid' => 2, 'sys_language_uid' => 1, 'l10n_parent' => 1]);
+
+        GeneralUtility::makeInstance(FileMetadataTranslationService::class)->translate(1);
+
+        self::assertSame('Hallo', Records::getRecord('sys_file_metadata', 2, 'title'));
+    }
+
+    public function testCacheSeparatesProfilesWithinOneProviderClass(): void
+    {
+        $cache = GeneralUtility::makeInstance(TranslationCacheService::class);
+        $firstProfile = new DemoTranslationProvider('first');
+        $secondProfile = new DemoTranslationProvider('second');
+
+        self::assertSame('first', $cache->translate($firstProfile, ['Greeting'], 'EN', 'DE')[0]->text);
+        self::assertSame('second', $cache->translate($secondProfile, ['Greeting'], 'EN', 'DE')[0]->text);
+        self::assertSame('second', $cache->translate($secondProfile, ['Greeting', 'Welcome'], 'EN', 'DE')[0]->text);
+        self::assertSame(2, $secondProfile->translationCalls);
+        self::assertSame('first', $cache->translate($firstProfile, ['Greeting'], 'EN', 'DE')[0]->text);
+        self::assertSame(1, $firstProfile->translationCalls);
+    }
+
+}
+
+final class DemoTranslationProvider implements TranslationProviderInterface
+{
+    public int $translationCalls = 0;
+
+    public function __construct(private readonly string $profile = 'demo')
+    {
+    }
+
+    public function translate(array $texts, ?string $sourceLanguage, string $targetLanguage, bool $html = false): array
+    {
+        ++$this->translationCalls;
+        return array_map(fn (string $text): TranslatedText => new TranslatedText(match (true) {
+            $html => str_replace('>Welcome<', '>Willkommen<', $text),
+            $text === 'Welcome' => 'Hallo',
+            default => $this->profile,
+        }), $texts);
+    }
+
+    public function getLanguages(string $type): array
+    {
+        return $type === 'source' ? [['English', 'EN']] : [['German', 'DE']];
+    }
+
+    public function getCacheIdentifier(): string
+    {
+        return $this->profile;
+    }
+}

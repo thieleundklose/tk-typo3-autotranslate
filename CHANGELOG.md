@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+
+### Feature
+- Added the `translationProviderClass` setting and an interface for custom translation providers. Providers supply their own languages and credentials and can translate records, rich text and file metadata. DeepL remains the default with its existing API key and quota checks.
+- Added optional glossary support for custom providers and separated their translation and language caches by provider class and profile.
+
+### Changes
+- Renamed the site language palette to **Language Settings Autotranslate** and made the shared file metadata and batch translation labels provider-neutral.
+
+### Compatibility
+- Existing site language keys, DeepL cache entries, and SDK-based cache and glossary calls remain supported.
+
 ## [3.6.0] - 2026-10-10
 
 ### Feature
