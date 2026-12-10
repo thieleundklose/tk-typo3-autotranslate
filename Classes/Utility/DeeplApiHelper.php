@@ -8,9 +8,8 @@ use DeepL\AuthorizationException;
 use DeepL\DeepLException;
 use DeepL\TooManyRequestsException;
 use DeepL\TranslatorOptions;
-use TYPO3\CMS\Core\Cache\CacheManager;
-use TYPO3\CMS\Core\Cache\Exception\NoSuchCacheException;
-use TYPO3\CMS\Core\Utility\GeneralUtility;
+use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
+use ThieleUndKlose\Autotranslate\Translation\DeepLTranslationProvider;
 
 class DeeplApiHelper
 {
@@ -111,40 +110,11 @@ class DeeplApiHelper
         }
         $cacheIdentifier = 'deepl_' . $type . '_languages_' . md5($apiKey);
 
-        /** @var \TYPO3\CMS\Core\Cache\Frontend\VariableFrontend $cache */
-        $cache = null;
         try {
-            $cache = GeneralUtility::makeInstance(
-                CacheManager::class
-            )->getCache('autotranslate');
-        } catch (NoSuchCacheException $e) {
-            // Cache not configured, fallback to direct API call
-        }
-
-        // Try to fetch from cache
-        if ($cache && $cache->has($cacheIdentifier)) {
-            $data = $cache->get($cacheIdentifier);
-            if (is_array($data)) {
-                return $data;
-            }
-        }
-
-        // Not in cache: fetch from DeepL
-        try {
-            $translator = self::createTranslator($apiKey);
-            if ($type === 'source') {
-                $languages = $translator->getSourceLanguages();
-            } else {
-                $languages = $translator->getTargetLanguages();
-            }
-            $result = [];
-            foreach ($languages as $language) {
-                $result[] = [$language->name, $language->code];
-            }
-            if ($cache) {
-                $cache->set($cacheIdentifier, $result, [], 86400 * 7); // 7 days cache-lifetime
-            }
-            return $result;
+            return TranslationCacheService::getLanguageList(
+                $cacheIdentifier,
+                static fn (): array => (new DeepLTranslationProvider(self::createTranslator($apiKey)))->getLanguages($type)
+            );
         } catch (\Exception $e) {
             return [];
         }

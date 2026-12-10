@@ -10,6 +10,7 @@ use ThieleUndKlose\Autotranslate\Domain\Repository\BatchItemRepository;
 use ThieleUndKlose\Autotranslate\Domain\Repository\LogRepository;
 use ThieleUndKlose\Autotranslate\Service\BatchTranslationService;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
+use ThieleUndKlose\Autotranslate\Translation\TranslationProviderFactory;
 use ThieleUndKlose\Autotranslate\Utility\FlashMessageUtility;
 use ThieleUndKlose\Autotranslate\Utility\LogUtility;
 use ThieleUndKlose\Autotranslate\Utility\PageUtility;
@@ -531,7 +532,18 @@ class BatchTranslationBaseController extends ActionController
         $apiKeyDetails = \ThieleUndKlose\Autotranslate\Utility\TranslationHelper::apiKey($this->pageUid ?? null);
         $apiKey = $apiKeyDetails['key'] ?? null;
 
-        $this->deeplApiKeyDetails = \ThieleUndKlose\Autotranslate\Utility\DeeplApiHelper::checkApiKey($apiKey);
+        $this->deeplApiKeyDetails = TranslationProviderFactory::checkConfiguration($apiKey);
+
+        if (TranslationProviderFactory::usesCustomProvider()) {
+            if ($this->deeplApiKeyDetails['error']) {
+                $this->addFlashMessage(
+                    'Translation provider',
+                    $this->deeplApiKeyDetails['error'],
+                    FlashMessageUtility::adjustSeverityForTypo3Version(FlashMessageUtility::MESSAGE_ERROR)
+                );
+            }
+            return;
+        }
 
         if ($apiKey) {
             $maskedApiKey = '';

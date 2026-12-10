@@ -4,12 +4,12 @@ The basic configuration must be done via **Site Management / Sites / Autotransla
 
 ![DeepL](../../Images/SiteConfiguration.png)
 
-### Translatable Languages
+### Language Settings Autotranslate
 
-You should set the DeepL source language to your base language, otherwise DeepL will try to detect it based on the text to be translated. (since v1.1.1)
+Select the source language for your site’s default language. If you leave it empty, the provider receives a request to detect the language from the source text.
 ![DeeplSourceLanguage](../../Images/DeeplSourceLanguage.png)
 
-You have to set the DeepL target language for each language to be translated.
+Select the target language for each site language you want to translate into. The configured translation provider supplies the language options.
 ![DeeplTargetLanguage](../../Images/DeeplTargetLanguage.png)
 
 If glossary support is enabled, the source language must be configured explicitly. DeepL glossaries require both source and target languages.

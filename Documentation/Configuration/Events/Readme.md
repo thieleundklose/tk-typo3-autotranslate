@@ -6,11 +6,11 @@ AutoTranslate dispatches PSR-14 events for project-specific customizations.
 
 `ThieleUndKlose\Autotranslate\Event\AfterTranslateEvent` allows post-processing of translated record values before AutoTranslate persists the translated record data.
 
-The event is dispatched after DeepL results have been mapped back to record columns and after configured copy fields have been applied. It runs before AutoTranslate adds internal fields such as `l10n_state` and `autotranslate_last`.
+The event is dispatched after translation results have been mapped back to record columns and after configured copy fields have been applied. It runs before AutoTranslate adds internal fields such as `l10n_state` and `autotranslate_last`.
 
 Typical use cases:
 
-* Normalize special characters returned by DeepL.
+* Normalize special characters returned by the translation provider.
 * Apply project-specific replacements.
 * Clean up translated HTML or text fragments.
 * Adjust translated values depending on table, record type or target language.
