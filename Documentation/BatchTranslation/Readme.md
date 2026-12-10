@@ -42,7 +42,7 @@ Typical messages include:
 - Notice: `No configured translatable fields were changed for table tt_content.`
 - Notice: `No non-empty field values were translated by DeepL.`
 - Warning: `No translatable fields are configured for table tt_content.`
-- Error: `No DeepL target language is configured for site language 2.`
+- Error: `No translation target language is configured for site language 2.`
 
 Saving a source record without selected AutoTranslate target languages does not start a translation and does not create a flash message. Editing an already localized record does not trigger another automatic translation either.
 

@@ -6,7 +6,9 @@ services:
 
   ThieleUndKlose\Autotranslate\:
     resource: '../Classes/*'
-    exclude: '../Classes/Event/*'
+    exclude:
+      - '../Classes/Event/*'
+      - '../Classes/Translation/*'
 
   ThieleUndKlose\Autotranslate\Command\BatchTranslation:
     tags:

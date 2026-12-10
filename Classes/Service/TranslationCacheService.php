@@ -3,12 +3,19 @@ declare(strict_types=1);
 
 namespace ThieleUndKlose\Autotranslate\Service;
 
-use TYPO3\CMS\Core\Cache\CacheManager;
-use TYPO3\CMS\Core\Cache\Frontend\FrontendInterface;
-use TYPO3\CMS\Core\Utility\GeneralUtility;
 use DeepL\TextResult;
+use Psr\Log\LoggerInterface;
+use ThieleUndKlose\Autotranslate\Translation\DeepLTranslationProvider;
+use ThieleUndKlose\Autotranslate\Translation\GlossaryTranslationProviderInterface;
+use ThieleUndKlose\Autotranslate\Translation\TranslatedText;
+use ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface;
+use ThieleUndKlose\Autotranslate\Utility\LogUtility;
+use TYPO3\CMS\Core\Cache\CacheManager;
+use TYPO3\CMS\Core\Cache\Exception\NoSuchCacheException;
+use TYPO3\CMS\Core\Cache\Frontend\FrontendInterface;
 use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
 use TYPO3\CMS\Core\Core\Environment;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
 
 class TranslationCacheService
 {
@@ -30,6 +37,98 @@ class TranslationCacheService
     }
 
     /**
+     * Reuse cached results and translate missing texts in their original order.
+     *
+     * @param list<string> $texts
+     * @return list<TranslatedText>
+     * @throws \UnexpectedValueException If the provider returns an invalid batch.
+     */
+    public function translate(
+        TranslationProviderInterface $provider,
+        array $texts,
+        ?string $sourceLanguage,
+        string $targetLanguage,
+        bool $html = false,
+        ?string $glossaryId = null,
+        ?LoggerInterface $logger = null
+    ): array {
+        if ($texts === []) {
+            return [];
+        }
+
+        // Keep the existing DeepL cache keys valid. Each provider sets its own request options.
+        $options = ['split_sentences' => true];
+        if ($html) {
+            $options['tag_handling'] = 'html';
+        }
+        $usesDeepL = $provider instanceof DeepLTranslationProvider;
+        if (!$usesDeepL) {
+            $options['provider'] = [get_class($provider), $provider->getCacheIdentifier()];
+        }
+        if ($glossaryId !== null && $provider instanceof GlossaryTranslationProviderInterface) {
+            $options['glossary'] = $glossaryId;
+            $provider = $provider->withGlossary($glossaryId);
+        }
+
+        $readCache = fn (string $key): ?array => $this->getCachedProviderResults($key, !$usesDeepL);
+        $cacheKey = $this->generateCacheKey($texts, $sourceLanguage, $targetLanguage, $options);
+        $cached = $readCache($cacheKey);
+        if ($cached !== null && array_values($cached) === $cached && count($cached) === count($texts)) {
+            if ($logger !== null) {
+                LogUtility::log($logger, 'Complete cache hit for {count} texts', ['count' => count($texts)]);
+            }
+            return $cached;
+        }
+
+        $partial = $this->findPartialCacheHits($texts, $sourceLanguage, $targetLanguage, $options, $readCache);
+        $results = $partial['cached'];
+        if ($partial['uncached'] !== []) {
+            if ($logger !== null) {
+                LogUtility::log($logger, 'Translating {uncached} texts, {cached} from cache', [
+                    'uncached' => count($partial['uncached']),
+                    'cached' => count($results),
+                ]);
+            }
+
+            $fresh = $provider->translate($partial['uncached'], $sourceLanguage, $targetLanguage, $html);
+            if (array_values($fresh) !== $fresh || count($fresh) !== count($partial['uncached'])) {
+                throw new \UnexpectedValueException('The translation provider must return one result per input text.');
+            }
+            foreach ($fresh as $index => $result) {
+                if (!$result instanceof TranslatedText) {
+                    throw new \UnexpectedValueException('The translation provider must return TranslatedText results.');
+                }
+                $results[$partial['mapping'][$index]] = $result;
+            }
+            $this->cacheIndividualTranslations($partial['uncached'], $fresh, $sourceLanguage, $targetLanguage, $options);
+        }
+
+        ksort($results);
+        $this->setCachedTranslation($cacheKey, $results);
+        return $results;
+    }
+
+    public static function getLanguageList(string $identifier, \Closure $load): array
+    {
+        try {
+            $cache = GeneralUtility::makeInstance(CacheManager::class)->getCache('autotranslate');
+        } catch (NoSuchCacheException $error) {
+            return $load();
+        }
+
+        if ($cache->has($identifier)) {
+            $entries = $cache->get($identifier);
+            if (is_array($entries)) {
+                return $entries;
+            }
+        }
+
+        $entries = $load();
+        $cache->set($identifier, $entries, [], 86400 * 7);
+        return $entries;
+    }
+
+    /**
      * Generates cache key for translation request
      */
     public function generateCacheKey(array $toTranslate, ?string $sourceLang, string $targetLang, array $options): string
@@ -45,9 +144,26 @@ class TranslationCacheService
     }
 
     /**
-     * Get cached translation results
+     * Read cached results in the DeepL SDK format for existing callers.
+     *
+     * @return array<array-key, TextResult>|null
      */
     public function getCachedTranslation(string $cacheKey): ?array
+    {
+        $results = $this->getCachedProviderResults($cacheKey, false);
+        if ($results === null) {
+            return null;
+        }
+
+        return array_map(static fn (TranslatedText $result): TextResult => new TextResult(
+            $result->text,
+            $result->detectedSourceLang,
+            $result->billedCharacters ?? 0,
+            $result->modelTypeUsed
+        ), $results);
+    }
+
+    private function getCachedProviderResults(string $cacheKey, bool $allowMissingSourceLanguage): ?array
     {
         if ($this->cache === null || !$this->cache->has($cacheKey)) {
             return null;
@@ -60,7 +176,7 @@ class TranslationCacheService
 
         $results = $this->unserializeTextResults($cached);
         foreach ($results as $result) {
-            if (!$result instanceof TextResult) {
+            if (!$result instanceof TranslatedText || (!$allowMissingSourceLanguage && $result->detectedSourceLang === null)) {
                 return null;
             }
         }
@@ -69,7 +185,7 @@ class TranslationCacheService
     }
 
     /**
-     * Cache translation results
+     * @param array<array-key, TextResult|TranslatedText|null> $textResults
      */
     public function setCachedTranslation(string $cacheKey, array $textResults, int $lifetime = 86400): void
     {
@@ -82,9 +198,28 @@ class TranslationCacheService
     }
 
     /**
-     * Get partial cache hits and uncached texts
+     * Cache hits use the original input keys. Each entry in mapping links a
+     * missing text's offset in uncached to its original input key.
+     *
+     * @param array<array-key, string> $toTranslate
+     * @return array{
+     *     cached: array<array-key, TextResult>,
+     *     uncached: array<array-key, string>,
+     *     mapping: list<array-key>
+     * }
      */
     public function getPartialCacheHits(array $toTranslate, ?string $sourceLang, string $targetLang, array $options): array
+    {
+        return $this->findPartialCacheHits(
+            $toTranslate,
+            $sourceLang,
+            $targetLang,
+            $options,
+            fn (string $key): ?array => $this->getCachedTranslation($key)
+        );
+    }
+
+    private function findPartialCacheHits(array $toTranslate, ?string $sourceLang, string $targetLang, array $options, \Closure $readCache): array
     {
         if ($this->cache === null) {
             // Cache disabled - all texts must be translated
@@ -102,14 +237,9 @@ class TranslationCacheService
         foreach ($toTranslate as $index => $text) {
             $singleTextKey = $this->generateCacheKey([$text], $sourceLang, $targetLang, $options);
 
-            if ($this->cache->has($singleTextKey)) {
-                $cached = $this->getCachedTranslation($singleTextKey);
-                if ($cached && isset($cached[0])) {
-                    $cachedResults[$index] = $cached[0];
-                } else {
-                    $uncachedTexts[] = $text;
-                    $indexMapping[count($uncachedTexts) - 1] = $index;
-                }
+            $cached = $readCache($singleTextKey);
+            if (isset($cached[0])) {
+                $cachedResults[$index] = $cached[0];
             } else {
                 $uncachedTexts[] = $text;
                 $indexMapping[count($uncachedTexts) - 1] = $index;
@@ -155,13 +285,13 @@ class TranslationCacheService
     }
 
     /**
-     * Serialize TextResult objects for caching
+     * Preserve the existing stored representation of translated texts.
      */
     private function serializeTextResults(array $textResults): array
     {
         $serialized = [];
         foreach ($textResults as $index => $result) {
-            if ($result instanceof TextResult) {
+            if ($result instanceof TranslatedText || $result instanceof TextResult) {
                 $serialized[$index] = [
                     'text' => $result->text,
                     'detected_source_lang' => $result->detectedSourceLang ?? null,
@@ -177,7 +307,7 @@ class TranslationCacheService
     }
 
     /**
-     * Unserialize cached data back to TextResult objects
+     * Restore translated texts from stored data.
      */
     private function unserializeTextResults(array $cached): array
     {
@@ -195,16 +325,16 @@ class TranslationCacheService
             }
 
             $detectedSourceLang = $data['detected_source_lang'] ?? null;
-            if (!is_string($detectedSourceLang) || trim($detectedSourceLang) === '') {
+            if ($detectedSourceLang !== null && (!is_string($detectedSourceLang) || trim($detectedSourceLang) === '')) {
                 $results[$index] = null;
                 continue;
             }
 
             $modelTypeUsed = $data['model_type_used'] ?? null;
-            $results[$index] = new TextResult(
+            $results[$index] = new TranslatedText(
                 $data['text'],
                 $detectedSourceLang,
-                (int)($data['billed_characters'] ?? 0),
+                isset($data['billed_characters']) ? (int)$data['billed_characters'] : null,
                 is_string($modelTypeUsed) && $modelTypeUsed !== '' ? $modelTypeUsed : null
             );
         }

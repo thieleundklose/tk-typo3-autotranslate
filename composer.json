@@ -45,14 +45,18 @@
             "TYPO3\\TestingFramework\\Composer\\ExtensionTestEnvironment::prepare"
         ],
         "ci:lint:php": [
-            "find . -path './.Build' -prune -o -path './Resources/Vendor' -prune -o -name '*.php' -print0 | xargs -0 -n1 php -l"
+            "find . -path './.Build' -prune -o -path './Resources/Vendor' -prune -o -path './var' -prune -o -name '*.php' -print0 | xargs -0 -n1 php -l"
         ],
         "ci:test:php:unit": [
             "phpunit --configuration Build/UnitTests.xml"
         ],
+        "ci:test:php:functional": [
+            "phpunit --configuration Build/FunctionalTests.xml"
+        ],
         "ci:test": [
-            "@ci:lint:php",
-            "@ci:test:php:unit"
+            "@ci:test:php:unit",
+            "@ci:test:php:functional",
+            "@ci:lint:php"
         ]
     },
     "extra": {

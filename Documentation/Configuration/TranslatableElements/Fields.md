@@ -28,7 +28,7 @@ Inside configured FlexForm columns, AutoTranslate translates FlexForm child fiel
 - `input`
 - `text`
 
-Rich text FlexForm fields are supported when the child field config enables richtext, for example with `enableRichtext = 1`. These values are sent to DeepL with HTML handling enabled.
+Rich text FlexForm fields are supported when the child field config enables richtext, for example with `enableRichtext = 1`. AutoTranslate sends these values to the provider with HTML handling enabled.
 
 Non-text FlexForm child fields are skipped, including checkboxes, select fields, numeric fields and link fields such as `renderType = inputLink` or `softref = typolink`.
 

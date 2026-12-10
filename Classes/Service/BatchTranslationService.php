@@ -72,7 +72,7 @@ class BatchTranslationService implements LoggerAwareInterface
         if (trim((string)($targetLanguageConfiguration['deeplTargetLang'] ?? '')) === '') {
             return $this->fail(
                 $item,
-                'No DeepL target language is configured for site language {targetLanguage}.',
+                'No translation target language is configured for site language {targetLanguage}.',
                 ['targetLanguage' => $item->getSysLanguageUid()]
             );
         }
