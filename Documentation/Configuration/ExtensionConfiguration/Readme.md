@@ -1,6 +1,6 @@
 # Extension Settings
 
-Here you can define DeepL API Key and which 3rd party content should be supported.
+Configure the translation provider, the DeepL API key for the default provider, and supported third-party content.
 
 Use "Additional supported record tables" for regular records such as news or address records.
 Use "Additional supported relation tables" for inline/reference child tables such as `sys_file_reference` or Mask item tables.
@@ -24,7 +24,7 @@ For detailed translation messages, the setting controls log persistence, not edi
 | Warning | Not written to the AutoTranslate log | Written to the AutoTranslate log | Shown when applicable |
 | Error | Always written | Always written | Shown when triggered from an interactive backend action |
 
-Notices describe expected no-op situations, for example saving a record without changing a configured translation field. Warnings indicate a configuration condition that may need attention, for example selecting target languages while no translatable fields are configured. Errors indicate an actual failed translation, such as an invalid API key, missing DeepL target-language mapping or API failure. This also applies to partial multi-language results: successful target languages are kept, but every failed target language is reported as an error.
+Notices describe expected no-op situations, for example saving a record without changing a configured translation field. Warnings indicate a configuration condition that may need attention, for example selecting target languages while no translatable fields are configured. Errors indicate an actual failed translation, such as an invalid API key, missing target-language mapping or provider failure. With partial multi-language results, AutoTranslate keeps successful translations and reports each failed target language as an error.
 
 Regular CLI item-processing status may still be written independently of detailed translation logging. Flash messages are never suppressed by the debug setting.
 
@@ -48,7 +48,7 @@ Relation tables are translated through their parent record. They only get `autot
 
 ## Fields copied without translation
 
-The extension setting **Fields to be copied into translated records** copies configured field values from the source record to the localized record without sending them to DeepL.
+The extension setting **Fields to be copied into translated records** copies configured field values from the source record to the localized record without sending them to the translation provider.
 
 The default is:
 
@@ -79,6 +79,27 @@ $GLOBALS['TYPO3_CONF_VARS']['HTTP']['proxy'] = [
 
 The proxy is used for API key validation, DeepL language loading, glossary access and translation requests.
 
+## Translation provider
+
+The optional `translationProviderClass` setting selects a translation provider for the installation. Leave it empty to use DeepL with the existing API key and usage settings.
+
+To try a replacement, put a class implementing `ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface` in your extension, register it as a public service, and set its class name:
+
+```yaml
+services:
+  Vendor\MyExtension\Translation\MyProvider:
+    public: true
+```
+
+```php
+$GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['translationProviderClass']
+    = \Vendor\MyExtension\Translation\MyProvider::class;
+```
+
+The provider manages its own credentials. Return one `TranslatedText` per input in the input order, preserving tags and attributes for HTML requests. The provider supplies the language options for the site form. Keep the configured site language codes and file metadata mapping compatible with the selected provider.
+
+Use the model or translation profile as the cache identifier. The cache also includes the provider class. Implement `GlossaryTranslationProviderInterface` if the provider can resolve the IDs stored by `deepltranslate_glossary` and apply the matching glossary. The DeepL provider supports this integration by default.
+
 ## Global file metadata translation
 
 AutoTranslate can translate global FAL metadata records from `sys_file_metadata`.
@@ -93,7 +114,7 @@ Only records with `sys_language_uid = 0` trigger automatic translation. Localize
 
 ### File metadata fields to translate
 
-Use **File metadata fields to translate** to define which `sys_file_metadata` fields should be sent to DeepL.
+Use **File metadata fields to translate** to define which `sys_file_metadata` fields are sent to the translation provider.
 
 Default:
 
@@ -103,21 +124,21 @@ alternative,title,description
 
 Only TCA fields of type `input` and `text` are translated. Technical fields and unsupported field types are ignored.
 
-### File metadata DeepL language mapping
+### File metadata language mapping
 
-Use **File metadata DeepL language mapping** to map TYPO3 `sys_language_uid` values to DeepL language codes.
+Use **File metadata language mapping** to map TYPO3 `sys_language_uid` values to language codes supported by the translation provider.
 
-The mapping must include the default language `0`, because this is used as the DeepL source language:
+The mapping must include language UID `0` for the source language.
 
 ```text
 0=DE,1=EN-US,2=FR
 ```
 
-DeepL source languages do not support regional variants. If a regional code is configured for language uid `0`, for example `0=EN-US` or `0=PT-BR`, AutoTranslate automatically sends the base code `EN` or `PT` as `source_lang`. Target language codes are kept unchanged.
+AutoTranslate converts regional source codes such as `0=EN-US` or `0=PT-BR` to the base code `EN` or `PT`. Target languages can retain their regional codes.
 
 In this example:
 
-- `0=DE` means default `sys_file_metadata` records are sent to DeepL as German source content.
+- `0=DE` means default `sys_file_metadata` records are sent to the provider as German source content.
 - `1=EN-US` means localized metadata records with `sys_language_uid = 1` are translated to English (US).
 - `2=FR` means localized metadata records with `sys_language_uid = 2` are translated to French.
 
@@ -153,7 +174,7 @@ Run the TYPO3 database compare after enabling or updating the extension.
 
 ### How to test
 
-1. Configure a global DeepL API key in the AutoTranslate extension settings.
+1. Configure a translation provider or set a global DeepL API key to use the default provider.
 2. Enable file metadata translation.
 3. Configure the language mapping, for example `0=DE,1=EN-US`.
 4. Configure default target languages, for example `1`.

@@ -5,18 +5,19 @@ declare(strict_types=1);
 namespace ThieleUndKlose\Autotranslate\Tests\Unit\Service;
 
 use DeepL\TextResult;
+use DeepL\Translator;
 use PHPUnit\Framework\TestCase;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
+use ThieleUndKlose\Autotranslate\Translation\DeepLTranslationProvider;
+use ThieleUndKlose\Autotranslate\Translation\TranslatedText;
+use ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface;
 use TYPO3\CMS\Core\Cache\Frontend\FrontendInterface;
 
 /**
  * Unit tests for TranslationCacheService serialization.
  *
- * Verifies that the serialize/unserialize roundtrip for DeepL TextResult
- * objects preserves all data. This is the regression test for issue #94:
- * unserializeTextResults() created anonymous classes instead of real
- * TextResult objects, causing serializeTextResults() to discard them
- * on re-serialization (instanceof TextResult check fails for anonymous classes).
+ * Issue #94 occurred when cached translations were discarded after a second
+ * roundtrip because their restored objects failed the result type check.
  *
  * @see https://github.com/thieleundklose/tk-typo3-autotranslate/issues/94
  */
@@ -26,6 +27,7 @@ final class TranslationCacheServiceTest extends TestCase
     private \ReflectionClass $reflection;
     private \ReflectionMethod $serialize;
     private \ReflectionMethod $unserialize;
+    private \ReflectionProperty $cacheProperty;
 
     protected function setUp(): void
     {
@@ -33,8 +35,16 @@ final class TranslationCacheServiceTest extends TestCase
         $this->service = $this->reflection->newInstanceWithoutConstructor();
 
         $this->serialize = $this->reflection->getMethod('serializeTextResults');
+        if (PHP_VERSION_ID < 80100) {
+            $this->serialize->setAccessible(true);
+        }
 
         $this->unserialize = $this->reflection->getMethod('unserializeTextResults');
+        $this->cacheProperty = $this->reflection->getProperty('cache');
+        if (PHP_VERSION_ID < 80100) {
+            $this->unserialize->setAccessible(true);
+            $this->cacheProperty->setAccessible(true);
+        }
     }
 
     /**
@@ -44,8 +54,8 @@ final class TranslationCacheServiceTest extends TestCase
     public function testSingleRoundtripPreservesData(): void
     {
         $original = [
-            new TextResult('Hallo Welt', 'de', 10, 'quality_optimized'),
-            new TextResult('Bonjour le monde', 'fr', 16),
+            new TranslatedText('Hallo Welt', 'de', 10, 'quality_optimized'),
+            new TranslatedText('Bonjour le monde', 'fr', 16),
         ];
 
         $serialized = $this->serialize->invoke($this->service, $original);
@@ -65,16 +75,16 @@ final class TranslationCacheServiceTest extends TestCase
      * Verifies that a double roundtrip (serialize → unserialize → serialize
      * → unserialize) preserves all data. This is the exact scenario that
      * triggered issue #94: partial cache hits are unserialized, then mixed
-     * with fresh TextResult objects and re-serialized as a complete cache entry.
+     * with fresh TranslatedText objects and re-serialized as a complete cache entry.
      *
      * Without the fix, the second serialize() converts the anonymous class
-     * objects from the first unserialize() to null (instanceof TextResult fails).
+     * objects from the first unserialize() to null (instanceof TranslatedText fails).
      */
     public function testDoubleRoundtripPreservesData(): void
     {
         $original = [
-            new TextResult('Hello World', 'en', 11),
-            new TextResult('Bonjour', 'fr', 7),
+            new TranslatedText('Hello World', 'en', 11),
+            new TranslatedText('Bonjour', 'fr', 7),
         ];
 
         // First roundtrip
@@ -98,14 +108,14 @@ final class TranslationCacheServiceTest extends TestCase
     /**
      * Verifies that null values in the result array are preserved through
      * the roundtrip. Null entries represent translation failures and must
-     * remain null, not be converted to empty TextResult objects.
+     * remain null, not be converted to empty TranslatedText objects.
      */
     public function testNullValuesArePreservedThroughRoundtrip(): void
     {
         $original = [
-            new TextResult('Hello', 'en', 5),
+            new TranslatedText('Hello', 'en', 5),
             null,
-            new TextResult('World', 'en', 5),
+            new TranslatedText('World', 'en', 5),
         ];
 
         $serialized = $this->serialize->invoke($this->service, $original);
@@ -119,18 +129,16 @@ final class TranslationCacheServiceTest extends TestCase
     }
 
     /**
-     * Verifies that unserialized results are instances of DeepL\TextResult,
-     * not anonymous classes. This ensures compatibility with instanceof
-     * checks throughout the codebase, particularly in serializeTextResults().
+     * Restored results must qualify for re-serialization after a cache hit.
      */
-    public function testUnserializedResultsAreTextResultInstances(): void
+    public function testUnserializedResultsAreTranslatedTextInstances(): void
     {
-        $original = [new TextResult('Test', 'en', 4)];
+        $original = [new TranslatedText('Test', 'en', 4)];
 
         $serialized = $this->serialize->invoke($this->service, $original);
         $unserialized = $this->unserialize->invoke($this->service, $serialized);
 
-        self::assertInstanceOf(TextResult::class, $unserialized[0]);
+        self::assertInstanceOf(TranslatedText::class, $unserialized[0]);
     }
 
     public function testMalformedCachedTranslationIsReturnedAsCacheMiss(): void
@@ -145,9 +153,57 @@ final class TranslationCacheServiceTest extends TestCase
             ],
         ]);
 
-        $cacheProperty = $this->reflection->getProperty('cache');
-        $cacheProperty->setValue($this->service, $cache);
+        $this->cacheProperty->setValue($this->service, $cache);
 
         self::assertNull($this->service->getCachedTranslation('cache-key'));
+    }
+
+    public function testDeepLProviderCanReadExistingCacheEntries(): void
+    {
+        $legacyKey = 'translation_' . md5(serialize([
+            'texts' => ['Hello'],
+            'source' => 'EN',
+            'target' => 'DE',
+            'options' => ['split_sentences' => true],
+        ]));
+        $cache = $this->createMock(FrontendInterface::class);
+        $cache->expects(self::once())->method('has')->with($legacyKey)->willReturn(true);
+        $cache->expects(self::once())->method('get')->with($legacyKey)->willReturn([
+            ['text' => 'Hallo', 'detected_source_lang' => 'EN', 'billed_characters' => 5, 'model_type_used' => null],
+        ]);
+        $this->cacheProperty->setValue($this->service, $cache);
+        $client = $this->createMock(Translator::class);
+        $client->expects(self::never())->method('translateText');
+
+        $result = $this->service->translate(new DeepLTranslationProvider($client), ['Hello'], 'EN', 'DE');
+        self::assertSame('Hallo', $result[0]->text);
+        self::assertSame(5, $result[0]->billedCharacters);
+    }
+
+    public function testPublicCacheMethodsStillAcceptAndReturnDeepLResults(): void
+    {
+        $key = $this->service->generateCacheKey(['Hello'], 'EN', 'DE', []);
+        $stored = [['text' => 'Hallo', 'detected_source_lang' => 'en', 'billed_characters' => 5, 'model_type_used' => null]];
+        $cache = $this->createMock(FrontendInterface::class);
+        $cache->expects(self::once())->method('set')->with($key, $stored, ['autotranslate'], 86400);
+        $cache->method('has')->willReturnCallback(static fn (string $candidate): bool => $candidate === $key);
+        $cache->method('get')->willReturn($stored);
+        $this->cacheProperty->setValue($this->service, $cache);
+
+        $this->service->setCachedTranslation($key, [new TextResult('Hallo', 'EN', 5)]);
+
+        self::assertInstanceOf(TextResult::class, $this->service->getCachedTranslation($key)[0]);
+        $partial = $this->service->getPartialCacheHits(['Hello'], 'EN', 'DE', []);
+        self::assertInstanceOf(TextResult::class, $partial['cached'][0]);
+        self::assertSame('Hallo', $partial['cached'][0]->text);
+    }
+
+    public function testProviderMustReturnOneResultPerInput(): void
+    {
+        $provider = $this->createStub(TranslationProviderInterface::class);
+        $provider->method('translate')->willReturn([new TranslatedText('Hallo')]);
+
+        $this->expectException(\UnexpectedValueException::class);
+        $this->service->translate($provider, ['Hello', 'World'], 'EN', 'DE');
     }
 }

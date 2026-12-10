@@ -9,6 +9,7 @@ services:
     exclude:
       - '../Classes/Backend/ContextMenu/*'
       - '../Classes/Event/*'
+      - '../Classes/Translation/*'
 
   ThieleUndKlose\Autotranslate\Command\BatchTranslation:
     tags:

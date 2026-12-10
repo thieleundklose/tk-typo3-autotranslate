@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Feature
+- Added the `translationProviderClass` setting and an interface for custom translation providers. Providers supply their own languages and credentials and can translate records, rich text and file metadata. DeepL remains the default with its existing API key and quota checks.
+- Added optional glossary support for custom providers and separated their translation and language caches by provider class and profile.
+
+### Changes
+- Renamed the site language palette to **Language Settings Autotranslate** and made the shared file metadata and batch translation labels provider-neutral.
+
+### Compatibility
+- Existing site language keys, DeepL cache entries, and SDK-based cache and glossary calls remain supported.
+
 ### Fixes
 - Processed parent records before their inline children so newly localized children receive a full translation and stay linked to the translated parent. Tables configured in both `additionalTables` and `additionalReferenceTables` now translate each field at most once per target language in the same run ([Issue #170](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/170)).
 - Inline translation now respects the parent table and match fields from TCA. This prevents records from another parent table or inline field from being translated or reassigned with the current parent.
