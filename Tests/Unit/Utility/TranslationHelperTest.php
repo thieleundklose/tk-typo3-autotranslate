@@ -97,4 +97,28 @@ final class TranslationHelperTest extends TestCase
             )
         );
     }
+
+    public function testInlineRelationRejectsChildOfDifferentParentTableWithSameUid(): void
+    {
+        $relation = TranslationHelper::inlineRelationFields([
+            'foreign_field' => 'parent_uid',
+            'foreign_table_field' => 'parent_table',
+        ], 'tt_content', 42);
+
+        self::assertTrue(TranslationHelper::matchesInlineRelation(['parent_uid' => '42', 'parent_table' => 'tt_content'], $relation));
+        self::assertFalse(TranslationHelper::matchesInlineRelation(['parent_uid' => '42', 'parent_table' => 'pages'], $relation));
+    }
+
+    public function testInlineRelationRejectsOtherSlotsForSameParent(): void
+    {
+        $relation = TranslationHelper::inlineRelationFields([
+            'foreign_field' => 'parent_uid',
+            'foreign_match_fields' => ['slot' => 'main', 'position' => 0],
+        ], 'tt_content', 42);
+
+        self::assertTrue(TranslationHelper::matchesInlineRelation(['parent_uid' => 42, 'slot' => 'main', 'position' => '0'], $relation));
+        self::assertFalse(TranslationHelper::matchesInlineRelation(['parent_uid' => 42, 'slot' => 'other', 'position' => '0'], $relation));
+        self::assertFalse(TranslationHelper::matchesInlineRelation(['parent_uid' => 42, 'slot' => 'main', 'position' => '1'], $relation));
+        self::assertFalse(TranslationHelper::matchesInlineRelation(['parent_uid' => 42, 'slot' => 'main'], $relation));
+    }
 }

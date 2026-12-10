@@ -197,10 +197,11 @@ class Records
      * @param string $table
      * @param string $fields
      * @param array $constraints
+     * @param array $fieldValues Column values for parameterized equality conditions
      * @return array|mixed[]
      * @throws Exception
      */
-    public static function getRecords(string $table, string $fields, array $constraints = []): array
+    public static function getRecords(string $table, string $fields, array $constraints = [], array $fieldValues = []): array
     {
         $queryBuilder = self::getQueryBuilder($table);
         $fieldList = GeneralUtility::trimExplode(',', $fields, true);
@@ -209,6 +210,10 @@ class Records
             ->from($table);
         foreach ($constraints as $constraint) {
             $query->andWhere($constraint);
+        }
+
+        foreach ($fieldValues as $field => $value) {
+            $query->andWhere($queryBuilder->expr()->eq($field, $queryBuilder->createNamedParameter($value)));
         }
 
         return $query->executeQuery()->fetchFirstColumn();
