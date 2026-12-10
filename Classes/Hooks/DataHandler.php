@@ -25,6 +25,7 @@ use ThieleUndKlose\Autotranslate\Service\FileMetadataTranslationService;
 use TYPO3\CMS\Core\SingletonInterface;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use ThieleUndKlose\Autotranslate\Utility\Translator;
+use ThieleUndKlose\Autotranslate\Utility\TranslationRun;
 
 class DataHandler implements SingletonInterface
 {
@@ -229,120 +230,164 @@ class DataHandler implements SingletonInterface
         $translationQueue = $this->translationQueue;
         $this->translationQueue = [];
 
+        $run = new TranslationRun();
+        $items = [];
+        $sourceRecords = [];
+        $targetLanguages = [];
         foreach ($translationQueue as $table => $records) {
+            foreach ($records as $uid => $queueItem) {
+                $key = $table . ':' . $uid;
+                $run->rememberChanges($table, (int)$uid, $queueItem['changedFields']);
+                $items[$key] = [$table, (int)$uid, $queueItem];
+                $sourceRecords[$key] = Records::getRecord($table, (int)$uid) ?? [];
+                foreach (GeneralUtility::intExplode(',', (string)($sourceRecords[$key][Translator::AUTOTRANSLATE_LANGUAGES] ?? ''), true) as $language) {
+                    $targetLanguages[$language] = $language;
+                }
+            }
+        }
+        // A child can inherit a language which is not selected on the child itself.
+        foreach ($items as [$table, $uid]) {
+            foreach ($targetLanguages as $language) {
+                $run->rememberExisting($table, $uid, $language, (bool)Records::getRecordTranslation($table, $uid, $language));
+            }
+        }
+        $parents = [];
+        foreach ($items as $parentKey => [$table, $uid]) {
+            foreach ($GLOBALS['TCA'][$table]['columns'] ?? [] as $column) {
+                $config = $column['config'] ?? [];
+                if (($config['type'] ?? '') !== 'inline' || empty($config['foreign_field'])) {
+                    continue;
+                }
+                $relationFields = TranslationHelper::inlineRelationFields($config, $table, $uid);
+                foreach ($items as $childKey => [$childTable]) {
+                    if ($childTable === ($config['foreign_table'] ?? '')
+                        && TranslationHelper::matchesInlineRelation($sourceRecords[$childKey], $relationFields)
+                    ) {
+                        $parents[$childKey][] = $parentKey;
+                    }
+                }
+            }
+        }
+        Translator::withTranslationRun(function () use ($items, $parents, $parentObject): void {
+            $this->processTranslationQueue(TranslationRun::order($items, $parents), $parentObject);
+        }, $run);
+    }
+
+    private function processTranslationQueue(array $items, \TYPO3\CMS\Core\DataHandling\DataHandler $parentObject): void
+    {
+        $logger = GeneralUtility::makeInstance(LogManager::class)->getLogger(self::class);
+        foreach ($items as [$table, $recordUid, $queueItem]) {
             if (!in_array($table, TranslationHelper::tablesToTranslate(), true)) {
                 continue;
             }
 
-            foreach ($records as $recordUid => $queueItem) {
-                $pageId = (int)$queueItem['pageId'];
-                $changedFields = $queueItem['changedFields'];
+            $pageId = (int)$queueItem['pageId'];
+            $changedFields = $queueItem['changedFields'];
 
-                $record = Records::getRecord($table, (int)$recordUid);
-                if ($record === null) {
-                    continue;
-                }
+            $record = Records::getRecord($table, (int)$recordUid);
+            if ($record === null) {
+                continue;
+            }
 
-                if (
-                    $table === 'pages'
-                    && $changedFields !== null
-                    && !in_array('slug', $changedFields, true)
-                    && (bool)TranslationHelper::siteConfigurationValue($pageId, ['autotranslatePagesUpdateSlug'])
-                    && SlugUtility::usesTranslatedFields(
-                        SlugUtility::slugFields('pages') ?? [],
-                        array_intersect_key($record, array_flip($changedFields))
-                    )
-                ) {
-                    try {
-                        $slug = SlugUtility::generateSlug($record, 'pages', 'slug');
-                        if ($slug !== null) {
-                            SlugUtility::updatePageSlug((int)$recordUid, $slug);
-                        }
-                    } catch (\Exception $e) {
-                        $logger->error('Source page slug update failed for pages:{uid}: {error}', [
-                            'uid' => (int)$recordUid,
-                            'error' => $e->getMessage(),
-                            'exception' => $e,
-                        ]);
-                        FlashMessageUtility::addMessage(
-                            'Error updating source page slug: ' . $e->getMessage(),
-                            'Page Slug Update Error',
-                            FlashMessageUtility::MESSAGE_ERROR
-                        );
-                    }
-                }
-
-                $targetLanguages = GeneralUtility::trimExplode(
-                    ',',
-                    (string)($record[Translator::AUTOTRANSLATE_LANGUAGES] ?? ''),
-                    true
-                );
-
-                if ($targetLanguages === []) {
-                    continue;
-                }
-
-                $translator = GeneralUtility::makeInstance(Translator::class, (int)$pageId);
-
+            if (
+                $table === 'pages'
+                && $changedFields !== null
+                && !in_array('slug', $changedFields, true)
+                && (bool)TranslationHelper::siteConfigurationValue($pageId, ['autotranslatePagesUpdateSlug'])
+                && SlugUtility::usesTranslatedFields(
+                    SlugUtility::slugFields('pages') ?? [],
+                    array_intersect_key($record, array_flip($changedFields))
+                )
+            ) {
                 try {
-                    $translationResult = self::runWithSuspendedHook(static function () use ($translator, $table, $recordUid, $parentObject, $targetLanguages, $changedFields) {
-                        return $translator->translateWithResult(
-                            $table,
-                            (int)$recordUid,
-                            $parentObject,
-                            implode(',', $targetLanguages),
-                            Translator::TRANSLATE_MODE_BOTH,
-                            $changedFields
-                        );
-                    });
-                    if ($translationResult->hasErrors()) {
-                        $hasTranslations = $translationResult->hasTranslations();
-                        $logger->error('Translation completed with errors for {table}:{uid}: {errors}', [
-                            'table' => $table,
-                            'uid' => (int)$recordUid,
-                            'errors' => $translationResult->getErrorSummary(),
-                        ]);
-                        FlashMessageUtility::addMessage(
-                            'Translation completed with errors: ' . $translationResult->getErrorSummary(),
-                            $hasTranslations ? 'Translation incomplete' : 'Translation failed',
-                            FlashMessageUtility::MESSAGE_ERROR
-                        );
-                    } elseif (!$translationResult->hasTranslations()) {
-                        $reason = $translationResult->getSkippedReasonSummary();
-                        $logMessage = 'Translation skipped for {table}:{uid}: {reason}';
-                        $logContext = [
-                            'table' => $table,
-                            'uid' => (int)$recordUid,
-                            'reason' => $reason !== '' ? $reason : 'No translation work for this record.',
-                        ];
-                        if ($translationResult->hasWarnings()) {
-                            $logger->warning($logMessage, $logContext);
-                        } else {
-                            $logger->notice($logMessage, $logContext);
-                        }
-                        FlashMessageUtility::addMessage(
-                            $reason !== ''
-                                ? 'No translation was performed: ' . $reason
-                                : 'No translation was performed because there was no translation work for this record.',
-                            'Translation skipped',
-                            $translationResult->hasWarnings()
-                                ? FlashMessageUtility::MESSAGE_WARNING
-                                : FlashMessageUtility::MESSAGE_NOTICE
-                        );
+                    $slug = SlugUtility::generateSlug($record, 'pages', 'slug');
+                    if ($slug !== null) {
+                        SlugUtility::updatePageSlug((int)$recordUid, $slug);
                     }
                 } catch (\Exception $e) {
-                    $logger->error('Translation failed for {table}:{uid}: {error}', [
-                        'table' => $table,
+                    $logger->error('Source page slug update failed for pages:{uid}: {error}', [
                         'uid' => (int)$recordUid,
                         'error' => $e->getMessage(),
                         'exception' => $e,
                     ]);
                     FlashMessageUtility::addMessage(
-                        'Error during translation: ' . $e->getMessage(),
-                        'Translation Error',
+                        'Error updating source page slug: ' . $e->getMessage(),
+                        'Page Slug Update Error',
                         FlashMessageUtility::MESSAGE_ERROR
                     );
                 }
+            }
+
+            $targetLanguages = GeneralUtility::trimExplode(
+                ',',
+                (string)($record[Translator::AUTOTRANSLATE_LANGUAGES] ?? ''),
+                true
+            );
+
+            if ($targetLanguages === []) {
+                continue;
+            }
+
+            $translator = GeneralUtility::makeInstance(Translator::class, (int)$pageId);
+
+            try {
+                $translationResult = self::runWithSuspendedHook(static function () use ($translator, $table, $recordUid, $parentObject, $targetLanguages, $changedFields) {
+                    return $translator->translateWithResult(
+                        $table,
+                        (int)$recordUid,
+                        $parentObject,
+                        implode(',', $targetLanguages),
+                        Translator::TRANSLATE_MODE_BOTH,
+                        $changedFields
+                    );
+                });
+                if ($translationResult->hasErrors()) {
+                    $hasTranslations = $translationResult->hasTranslations();
+                    $logger->error('Translation completed with errors for {table}:{uid}: {errors}', [
+                        'table' => $table,
+                        'uid' => (int)$recordUid,
+                        'errors' => $translationResult->getErrorSummary(),
+                    ]);
+                    FlashMessageUtility::addMessage(
+                        'Translation completed with errors: ' . $translationResult->getErrorSummary(),
+                        $hasTranslations ? 'Translation incomplete' : 'Translation failed',
+                        FlashMessageUtility::MESSAGE_ERROR
+                    );
+                } elseif (!$translationResult->hasTranslations()) {
+                    $reason = $translationResult->getSkippedReasonSummary();
+                    $logMessage = 'Translation skipped for {table}:{uid}: {reason}';
+                    $logContext = [
+                        'table' => $table,
+                        'uid' => (int)$recordUid,
+                        'reason' => $reason !== '' ? $reason : 'No translation work for this record.',
+                    ];
+                    if ($translationResult->hasWarnings()) {
+                        $logger->warning($logMessage, $logContext);
+                    } else {
+                        $logger->notice($logMessage, $logContext);
+                    }
+                    FlashMessageUtility::addMessage(
+                        $reason !== ''
+                            ? 'No translation was performed: ' . $reason
+                            : 'No translation was performed because there was no translation work for this record.',
+                        'Translation skipped',
+                        $translationResult->hasWarnings()
+                            ? FlashMessageUtility::MESSAGE_WARNING
+                            : FlashMessageUtility::MESSAGE_NOTICE
+                    );
+                }
+            } catch (\Exception $e) {
+                $logger->error('Translation failed for {table}:{uid}: {error}', [
+                    'table' => $table,
+                    'uid' => (int)$recordUid,
+                    'error' => $e->getMessage(),
+                    'exception' => $e,
+                ]);
+                FlashMessageUtility::addMessage(
+                    'Error during translation: ' . $e->getMessage(),
+                    'Translation Error',
+                    FlashMessageUtility::MESSAGE_ERROR
+                );
             }
         }
     }

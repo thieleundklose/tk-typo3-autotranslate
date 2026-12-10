@@ -111,6 +111,46 @@ Sie können weitere Tabellen für die Übersetzung hinzufügen:
 1. Öffnen Sie die Extension-Konfiguration
 2. Fügen Sie die zusätzlichen Tabellen unter dem Schlüssel `additionalTables` hinzu (komma-getrennt)
 
+Tabellenrollen und Inline-Übersetzung
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``additionalTables`` und ``additionalReferenceTables`` können dieselbe Tabelle
+enthalten. Die Einstellungen haben unterschiedliche Aufgaben:
+
+* Nur ``additionalTables``: eigenständige Übersetzung anhand von
+  ``autotranslate_languages`` und ``autotranslate_exclude`` am Datensatz.
+  Diese Optionen erscheinen auch beim Bearbeiten innerhalb eines Inline-Editors.
+* Nur ``additionalReferenceTables``: Übersetzung über einen Eltern-Datensatz in
+  dessen Zielsprache. Die beiden Optionen werden nicht eingeblendet; eventuell
+  gespeicherte Altwerte steuern diesen Referenzlauf nicht. Eigenständiges Speichern
+  startet keine automatische Übersetzung dieser Tabelle.
+* Beide Listen: beide Verarbeitungswege sind möglich. Eigene Zielsprachen steuern
+  den eigenständigen Lauf; der Referenzlauf verwendet die Zielsprache des Parents.
+  ``autotranslate_exclude`` verhindert die Textübersetzung auch über den Parent.
+  TYPO3-Lokalisierung und Zuordnung der Datensätze bleiben davon getrennt.
+
+Beispiel Powermail: ``tx_powermail_domain_model_form`` als ``additionalTables``
+eintragen. Für Formularseiten und Felder, die mit dem Formular übersetzt werden
+sollen, ``tx_powermail_domain_model_page`` und ``tx_powermail_domain_model_field``
+unter ``additionalReferenceTables`` ergänzen. Sollen diese Datensätze zusätzlich
+beim einzelnen Speichern übersetzt werden, gehören sie auch in ``additionalTables``.
+Die Textfelder müssen für jede Tabelle in der Site-Konfiguration hinterlegt sein.
+
+Die automatische Warteschlange verarbeitet Inline-Eltern vor ihren Kindern.
+Ein gemeinsamer, auf diesen Lauf begrenzter Status verhindert die wiederholte
+Übersetzung erfolgreich gespeicherter Felder derselben Tabelle, UID und Zielsprache.
+Unterschiedliche Zielsprachen und spätere Speichervorgänge bleiben unabhängig.
+Relationszuordnungen werden auch dann synchronisiert, wenn die Texte bereits über
+den Parent übersetzt wurden. Für bereits vorhandene Sprachversionen bleiben
+unveränderte Felder unverändert; im selben Lauf neu lokalisierte Kinder erhalten
+eine vollständige Übersetzung. Nicht übermittelte Inline-Kinder werden über die
+konfigurierten Referenztabellen aus der Datenbank ermittelt.
+
+Es werden nicht automatisch alle Tabellen aus ``additionalTables`` zu
+Referenztabellen. Insbesondere löst ein Rückverweis auf den Parent keine erneute
+Textübersetzung des Parents aus. Die Koordination gilt pro Übersetzungslauf,
+nicht als globaler Cache über getrennte Batch-Aufträge oder HTTP-Anfragen hinweg.
+
 ===================
 Verwendung
 ===================
