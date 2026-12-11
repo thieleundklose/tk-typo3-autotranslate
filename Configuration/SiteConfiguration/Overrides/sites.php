@@ -168,6 +168,10 @@ foreach ($tablesToTranslate as $table) {
 
 $referenceTablesToTranslate = TranslationHelper::additionalReferenceTables();
 foreach ($referenceTablesToTranslate as $table) {
+    if (in_array($table, $tablesToTranslate, true)) {
+        continue;
+    }
+
     $tableUpperCamelCase = GeneralUtility::underscoredToUpperCamelCase($table);
     $additionalFields = [];
 
