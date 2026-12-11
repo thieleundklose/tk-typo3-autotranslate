@@ -14,6 +14,7 @@
 
 ### Fixes
 - Added a TER ZIP build that includes the bundled DeepL and HTTP Discovery namespaces in the archive manifest to fix `Class "DeepL\Translator" not found` after a Classic mode installation.
+- Included the multipart stream builder namespace and the release version and bundled package metadata required by TYPO3 14.2 in Classic mode.
 - Processed parent records before their inline children so newly localized children receive a full translation and stay linked to the translated parent. Tables configured in both `additionalTables` and `additionalReferenceTables` now translate each field at most once per target language in the same run ([Issue #170](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/170)).
 - Inline translation now respects the parent table and match fields from TCA. This prevents records from another parent table or inline field from being translated or reassigned with the current parent.
 

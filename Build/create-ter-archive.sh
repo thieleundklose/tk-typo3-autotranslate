@@ -29,6 +29,15 @@ if (!preg_match('/^\d+\.\d+\.\d+(?:[-+][\w.-]+)*$/D', $version)) {
 
 // TER uses the archived composer.json to generate Classic mode autoload metadata.
 $manifest['autoload']['psr-4'] = $release['autoload']['psr-4'];
+
+// TYPO3 14.2.0 reads the version from the top-level field.
+$manifest['version'] = $version;
+$manifest['extra']['typo3/cms']['Package']['providesPackages'] = [
+    'deeplcom/deepl-php' => '',
+    'php-http/discovery' => '',
+    'php-http/multipart-stream-builder' => '',
+];
+
 $json = json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
 if (file_put_contents('composer.json', $json . "\n") === false) {
     throw new RuntimeException('Cannot write the TER Composer manifest.');
