@@ -7,7 +7,10 @@ use ThieleUndKlose\Autotranslate\Utility\TranslationHelper;
 use ThieleUndKlose\Autotranslate\Utility\SlugUtility;
 use TYPO3\CMS\Core\Utility\ExtensionManagementUtility;
 
-$siteConfiguration = isset($_REQUEST['site']) ? GeneralUtility::makeInstance(SiteFinder::class)->getSiteByIdentifier($_REQUEST['site'])->getConfiguration(): null;
+$configuredSite = isset($_REQUEST['site'])
+    ? GeneralUtility::makeInstance(SiteFinder::class)->getSiteByIdentifier($_REQUEST['site'])
+    : null;
+$siteConfiguration = $configuredSite !== null ? $configuredSite->getConfiguration() : null;
 
 $palettes = [];
 
@@ -17,7 +20,7 @@ $deeplAuthKeyDescription = [$usesCustomProvider
     : 'Enter your generated API key or generate a new one at https://www.deepl.com/account/'];
 
 if (!empty($siteConfiguration['deeplAuthKey'])) {
-    $source = null;
+    $source = 'Site configuration (root page ' . $configuredSite->getRootPageId() . ')';
     $apiKey = $siteConfiguration['deeplAuthKey'];
 } else {
     list('key' => $apiKey, 'source' => $source) = TranslationHelper::apiKey();
@@ -25,8 +28,7 @@ if (!empty($siteConfiguration['deeplAuthKey'])) {
 
 $providerStatus = TranslationProviderFactory::checkConfiguration($apiKey);
 if ($source && !$usesCustomProvider) {
-    $maskedApiKey = str_repeat('*', 20) . substr($apiKey, 20);
-    $deeplAuthKeyDescription[] = 'Defined: ' . $source . ' (' . $maskedApiKey . ')';
+    $deeplAuthKeyDescription[] = 'Defined: ' . $source;
 }
 if ($providerStatus['usage']) {
     $usage = $providerStatus['usage'];
@@ -35,7 +37,9 @@ if ($providerStatus['usage']) {
     $deeplAuthKeyDescription[] = $usage. ' Characters';
 }
 if ($providerStatus['error']) {
-    $deeplAuthKeyDescription[] = $providerStatus['error'];
+    $deeplAuthKeyDescription[] = $apiKey && !$usesCustomProvider
+        ? str_replace($apiKey, '[redacted]', $providerStatus['error'])
+        : $providerStatus['error'];
 }
 
 // add deepl auth key
