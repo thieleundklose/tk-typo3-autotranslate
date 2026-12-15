@@ -91,7 +91,15 @@ final class TranslationProviderTest extends FunctionalTestCase
         ]]);
         try {
             $translator = GeneralUtility::makeInstance(Translator::class, 2);
-            $result = $translator->translateWithResult('tt_content', 3, null, '1');
+
+            Records::updateRecord('tt_content', 3, ['header' => 'Uncached title']);
+            $failedResult = $translator->translateWithResult('tt_content', 3, null, '1');
+            self::assertStringContainsString('DeepL API Key has no characters left: 0', $failedResult->getErrorSummary());
+            self::assertNull(Records::getRecordTranslation('tt_content', 3, 1));
+
+            Records::updateRecord('tt_content', 3, ['header' => 'Welcome']);
+            $translator = GeneralUtility::makeInstance(Translator::class, 2);
+            $result = $translator->translateWithResult('tt_content', 3, null, '1', Translator::TRANSLATE_MODE_BOTH, ['header']);
             self::assertSame(2, $result->getTranslatedFieldCount(), $result->getErrorSummary());
             $translated = Records::getRecordTranslation('tt_content', 3, 1);
             self::assertSame('Hallo', $translated['header']);

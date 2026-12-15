@@ -40,7 +40,7 @@ class TranslationCacheService
      * Reuse cached results and translate missing texts in their original order.
      *
      * @param list<string> $texts
-     * @param (callable(): void)|null $beforeTranslate Runs only when the provider must translate missing texts.
+     * @param (callable(): bool)|null $beforeTranslate Runs on a cache miss. Returning false skips the request and returns no results.
      * @return list<TranslatedText>
      * @throws \UnexpectedValueException If the provider returns an invalid batch.
      */
@@ -85,8 +85,8 @@ class TranslationCacheService
         $partial = $this->findPartialCacheHits($texts, $sourceLanguage, $targetLanguage, $options, $readCache);
         $results = $partial['cached'];
         if ($partial['uncached'] !== []) {
-            if ($beforeTranslate !== null) {
-                $beforeTranslate();
+            if ($beforeTranslate !== null && $beforeTranslate() === false) {
+                return [];
             }
 
             if ($logger !== null) {
