@@ -13,6 +13,7 @@
 - Existing site language keys, DeepL cache entries, and SDK-based cache and glossary calls remain supported.
 
 ### Fixes
+- Reuse cached DeepL translations for records even when the quota is exhausted. Check the quota only when a cache miss requires sending text to DeepL ([Issue #164](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/164)).
 - Added a TER ZIP build that includes the bundled DeepL and HTTP Discovery namespaces in the archive manifest to fix `Class "DeepL\Translator" not found` after a Classic mode installation.
 - Included the multipart stream builder namespace and the release version and bundled package metadata required by TYPO3 14.2 in Classic mode.
 - Processed parent records before their inline children so newly localized children receive a full translation and stay linked to the translated parent. Tables configured in both `additionalTables` and `additionalReferenceTables` now translate each field at most once per target language in the same run ([Issue #170](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/170)).
