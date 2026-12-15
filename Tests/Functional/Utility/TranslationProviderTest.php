@@ -109,6 +109,47 @@ final class TranslationProviderTest extends FunctionalTestCase
         self::assertSame('<p><a href="https://example.test/">Willkommen</a></p>', $translated['bodytext']);
     }
 
+    public function testFileReferenceTranslationPreservesMetadataInheritance(): void
+    {
+        $this->setUpContentForTranslation([
+            'autotranslateTtContentFileReferences' => 'image',
+            'autotranslateSysFileReferenceTextfields' => 'alternative,title,description',
+        ]);
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['additionalReferenceTables'] = 'sys_file_reference';
+        $translator = GeneralUtility::makeInstance(Translator::class, 2);
+        $initialResult = $translator->translateWithResult('tt_content', 3, null, '1');
+        self::assertSame(2, $initialResult->getTranslatedFieldCount(), $initialResult->getErrorSummary());
+        $localizedParent = Records::getRecordTranslation('tt_content', 3, 1);
+        $this->getConnectionPool()->getConnectionForTable('tt_content')->update('tt_content', ['bodytext' => null], ['uid' => 3]);
+
+        $references = $this->getConnectionPool()->getConnectionForTable('sys_file_reference');
+        $common = ['pid' => 2, 'tablenames' => 'tt_content', 'fieldname' => 'image', 'uid_local' => 42];
+        $references->insert('sys_file_reference', $common + [
+            'uid' => 8,
+            'uid_foreign' => 3,
+            'alternative' => null,
+            'title' => '',
+            'description' => null,
+        ]);
+        $references->insert('sys_file_reference', $common + [
+            'uid' => 9,
+            'uid_foreign' => (int)$localizedParent['uid'],
+            'sys_language_uid' => 1,
+            'l10n_parent' => 8,
+            'alternative' => null,
+            'title' => 'Previous title',
+            'description' => 'Existing translated override',
+        ]);
+
+        $result = $translator->translateWithResult('tt_content', 3, null, '1', Translator::TRANSLATE_MODE_BOTH, ['image', 'bodytext']);
+        self::assertSame('', $result->getErrorSummary());
+        $localizedReference = Records::getRecord('sys_file_reference', 9);
+        self::assertNull($localizedReference['alternative']);
+        self::assertSame('', $localizedReference['title']);
+        self::assertSame('Existing translated override', $localizedReference['description']);
+        self::assertSame('', Records::getRecord('tt_content', (int)$localizedParent['uid'], 'bodytext'));
+    }
+
     public function testDeepLQuotaOnlyBlocksUncachedContent(): void
     {
         $this->setUpContentForTranslation();
