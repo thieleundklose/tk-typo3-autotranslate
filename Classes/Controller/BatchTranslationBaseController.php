@@ -529,7 +529,7 @@ class BatchTranslationBaseController extends ActionController
 
     protected function addDeeplApiKeyInfoMessage(): void
     {
-        $apiKeyDetails = \ThieleUndKlose\Autotranslate\Utility\TranslationHelper::apiKey($this->pageUid ?? null);
+        $apiKeyDetails = TranslationHelper::apiKey($this->pageUid ?? null);
         $apiKey = $apiKeyDetails['key'] ?? null;
 
         $this->deeplApiKeyDetails = TranslationProviderFactory::checkConfiguration($apiKey);
@@ -545,24 +545,6 @@ class BatchTranslationBaseController extends ActionController
             return;
         }
 
-        if ($apiKey) {
-            $maskedApiKey = '';
-            $count = 0;
-            for ($i = 0; $i < strlen($apiKey); $i++) {
-                $char = $apiKey[$i];
-                if ($char === '-') {
-                    $maskedApiKey .= '-';
-                } elseif ($count < 20) {
-                    $maskedApiKey .= '*';
-                    $count++;
-                } else {
-                    $maskedApiKey .= $char;
-                }
-            }
-        } else {
-            $maskedApiKey = '(not set)';
-        }
-
         $description = [];
         $messageType = FlashMessageUtility::adjustSeverityForTypo3Version(FlashMessageUtility::MESSAGE_INFO);
 
@@ -576,13 +558,15 @@ class BatchTranslationBaseController extends ActionController
             $description[] = trim($usage) . ' Characters';
         }
         if ($this->deeplApiKeyDetails['error']) {
-            $description[] = $this->deeplApiKeyDetails['error'];
+            $description[] = $apiKey
+                ? str_replace($apiKey, '[redacted]', $this->deeplApiKeyDetails['error'])
+                : $this->deeplApiKeyDetails['error'];
             $messageType = FlashMessageUtility::adjustSeverityForTypo3Version(FlashMessageUtility::MESSAGE_ERROR);
         }
 
         if (!empty($description)) {
             $this->addFlashMessage(
-                'DeepL API Key: ' . $maskedApiKey,
+                'DeepL API Key: ' . ($apiKeyDetails['source'] ?? '(not set)'),
                 implode(PHP_EOL, $description),
                 $messageType
             );

@@ -520,7 +520,7 @@ class TranslationHelper
                 if ($configuration['deeplAuthKey'] ?? null) {
                     return [
                         'key' => $configuration['deeplAuthKey'],
-                        'source' => 'Site configuration of page ' . $pageId
+                        'source' => 'Site configuration (root page ' . $site->getRootPageId() . ')'
                     ];
                 }
             } catch (SiteNotFoundException $e) {}
@@ -553,7 +553,7 @@ class TranslationHelper
             if ($configuration['deeplAuthKey'] ?? null) {
                 return [
                     'key' => $configuration['deeplAuthKey'],
-                    'source' => 'Site configuration of page ' . $site->getRootPageId()
+                    'source' => 'Site configuration (root page ' . $site->getRootPageId() . ')'
                 ];
             }
         }

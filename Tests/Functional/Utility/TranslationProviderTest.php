@@ -6,6 +6,7 @@ namespace ThieleUndKlose\Autotranslate\Tests\Functional\Utility;
 
 use DeepL\TextResult;
 use Symfony\Component\DependencyInjection\Container;
+use ThieleUndKlose\Autotranslate\Controller\BatchTranslationBaseController;
 use ThieleUndKlose\Autotranslate\Service\FileMetadataTranslationService;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
 use ThieleUndKlose\Autotranslate\Translation\TranslatedText;
@@ -47,6 +48,54 @@ final class TranslationProviderTest extends FunctionalTestCase
 
         self::assertContains('EN', $getValues($columns['deeplSourceLang']['config']['items']));
         self::assertContains('DE', $getValues($columns['deeplTargetLang']['config']['items']));
+    }
+
+    public function testDeepLKeyHintsOnlyShowTheConfiguredSource(): void
+    {
+        $apiKey = 'synthetic-test-key-for-visible-suffix';
+        $this->withDeepLStatus($apiKey, [
+            'isValid' => false,
+            'error' => 'DeepL test error: ' . $apiKey,
+        ], function (): void {
+            $description = (new SiteTcaConfiguration())->getTca()['site']['columns']['deeplAuthKey']['description'];
+            self::assertContains('Defined: Extension settings of autotranslate', explode(PHP_EOL, $description));
+            self::assertStringContainsString('DeepL test error: [redacted]', $description);
+            self::assertStringNotContainsString('visible-suffix', $description);
+
+            $this->assertBatchDeepLKeyMessage(0, 'Extension settings of autotranslate', 'DeepL test error: [redacted]');
+        });
+    }
+
+    public function testSiteKeyHintsShowTheRootPageOnASubpage(): void
+    {
+        $apiKey = 'synthetic-test-site-key-with-visible-suffix';
+        $this->setUpContentForTranslation(['deeplAuthKey' => $apiKey]);
+        $_REQUEST['site'] = 'provider-test';
+
+        $this->withDeepLStatus($apiKey, ['isValid' => false, 'error' => 'DeepL test error'], function (): void {
+            $this->assertBatchDeepLKeyMessage(2, 'Site configuration (root page 1)', 'DeepL test error');
+
+            $description = (new SiteTcaConfiguration())->getTca()['site']['columns']['deeplAuthKey']['description'];
+            self::assertContains('Defined: Site configuration (root page 1)', explode(PHP_EOL, $description));
+            self::assertStringNotContainsString('visible-suffix', $description);
+        });
+    }
+
+    private function assertBatchDeepLKeyMessage(int $pageUid, string $source, string $status): void
+    {
+        $controller = $this->getMockBuilder(BatchTranslationBaseController::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['addFlashMessage'])
+            ->getMock();
+        $controller->expects(self::once())->method('addFlashMessage')->with('DeepL API Key: ' . $source, $status);
+        $pageUidProperty = new \ReflectionProperty(BatchTranslationBaseController::class, 'pageUid');
+        $method = new \ReflectionMethod(BatchTranslationBaseController::class, 'addDeeplApiKeyInfoMessage');
+        if (PHP_VERSION_ID < 80100) {
+            $pageUidProperty->setAccessible(true);
+            $method->setAccessible(true);
+        }
+        $pageUidProperty->setValue($controller, $pageUid);
+        $method->invoke($controller);
     }
 
     public function testConfiguredProviderTranslatesAndStoresPlainTextAndRichText(): void
@@ -143,7 +192,11 @@ final class TranslationProviderTest extends FunctionalTestCase
 
     private function withExhaustedDeepLQuota(callable $test): void
     {
-        $apiKey = 'offline-test-key';
+        $this->withDeepLStatus('offline-test-key', ['isValid' => true, 'charactersLeft' => 0], $test);
+    }
+
+    private function withDeepLStatus(string $apiKey, array $status, callable $test): void
+    {
         $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['translationProviderClass'] = '';
         $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['apiKey'] = $apiKey;
 
@@ -152,9 +205,9 @@ final class TranslationProviderTest extends FunctionalTestCase
             $apiKeyCheckCache->setAccessible(true);
         }
         $previousKeyChecks = $apiKeyCheckCache->getValue();
-        $apiKeyCheckCache->setValue(null, [$apiKey => [
-            'isValid' => true,
-            'charactersLeft' => 0,
+        $apiKeyCheckCache->setValue(null, [$apiKey => $status + [
+            'usage' => null,
+            'charactersLeft' => null,
             'error' => null,
             'warning' => null,
         ]]);
@@ -165,11 +218,11 @@ final class TranslationProviderTest extends FunctionalTestCase
         }
     }
 
-    private function setUpContentForTranslation(): void
+    private function setUpContentForTranslation(array $siteSettings = []): void
     {
         $this->importCSVDataSet(__DIR__ . '/../Fixtures/Database/pages.csv');
         $siteWriter = class_exists(SiteWriter::class) ? SiteWriter::class : SiteConfiguration::class;
-        GeneralUtility::makeInstance($siteWriter)->write('provider-test', [
+        GeneralUtility::makeInstance($siteWriter)->write('provider-test', $siteSettings + [
             'rootPageId' => 1,
             'base' => 'https://example.test/',
             'autotranslateTtContentEnabled' => true,
