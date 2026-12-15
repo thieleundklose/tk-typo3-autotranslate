@@ -18,12 +18,15 @@ declare(strict_types=1);
 namespace ThieleUndKlose\Autotranslate\Utility;
 
 use Doctrine\DBAL\Driver\Exception;
+use TYPO3\CMS\Core\Cache\CacheManager;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\Query\QueryBuilder;
 use TYPO3\CMS\Core\Database\Query\Restriction\EndTimeRestriction;
 use TYPO3\CMS\Core\Database\Query\Restriction\HiddenRestriction;
 use TYPO3\CMS\Core\Database\Query\Restriction\StartTimeRestriction;
+use TYPO3\CMS\Core\DataHandling\ReferenceIndexUpdater;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
+use TYPO3\CMS\Core\Utility\RootlineUtility;
 
 class Records
 {
@@ -168,6 +171,7 @@ class Records
      */
     public static function updateRecord(string $table, int $uid, ?array $properties = null)
     {
+        $previousFileReference = $table === 'sys_file_reference' ? self::getRecord($table, $uid) : null;
         $queryBuilder = self::getQueryBuilder($table);
         $update = $queryBuilder
             ->update($table)
@@ -189,6 +193,57 @@ class Records
             }
         }
         $update->executeStatement();
+
+        if (is_array($previousFileReference)) {
+            self::updateFileReferenceIndex($uid, $previousFileReference, $properties ?? []);
+        }
+    }
+
+    private static function updateFileReferenceIndex(int $uid, array $previous, array $changes): void
+    {
+        $workspace = (int)($previous['t3ver_wsid'] ?? 0);
+        $index = GeneralUtility::makeInstance(ReferenceIndexUpdater::class);
+        $index->registerForUpdate('sys_file_reference', $uid, $workspace);
+
+        // A moved reference must disappear from the old owner's index as well.
+        $oldOwnerTable = (string)($previous['tablenames'] ?? '');
+        $oldOwnerUid = (int)($previous['uid_foreign'] ?? 0);
+        $newOwnerTable = (string)($changes['tablenames'] ?? $oldOwnerTable);
+        $newOwnerUid = (int)($changes['uid_foreign'] ?? $oldOwnerUid);
+        $pageUids = [];
+        foreach ([[$oldOwnerTable, $oldOwnerUid], [$newOwnerTable, $newOwnerUid]] as [$table, $ownerUid]) {
+            if ($ownerUid > 0 && isset($GLOBALS['TCA'][$table])) {
+                $index->registerForUpdate($table, $ownerUid, $workspace);
+                if ($table === 'pages') {
+                    $pageUids[] = $ownerUid;
+                }
+            }
+        }
+        $index->update();
+        if ($pageUids !== []) {
+            self::invalidatePageRootlines($pageUids);
+        }
+    }
+
+    private static function invalidatePageRootlines(array $pageUids): void
+    {
+        $tags = [];
+        while ($pageUids !== []) {
+            $pageUid = (int)array_pop($pageUids);
+            if ($pageUid <= 0 || isset($tags[$pageUid])) {
+                continue;
+            }
+
+            $tags[$pageUid] = 'pageId_' . $pageUid;
+            // Overlaid rootlines can be tagged with the original live or default-language page.
+            $page = self::getRecord('pages', $pageUid);
+            $pageUids[] = (int)($page['t3ver_oid'] ?? 0);
+            $pageUids[] = (int)($page['l10n_parent'] ?? 0);
+        }
+
+        $cacheManager = GeneralUtility::makeInstance(CacheManager::class);
+        $cacheManager->getCache('rootline')->flushByTags(array_values($tags));
+        $cacheManager->getCache('runtime')->flushByTag(RootlineUtility::RUNTIME_CACHE_TAG);
     }
 
     /**

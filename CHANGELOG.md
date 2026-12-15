@@ -13,6 +13,7 @@
 - Existing site language keys, DeepL cache entries, and SDK-based cache and glossary calls remain supported.
 
 ### Fixes
+- Refresh the reference index for localized file references and invalidate cached rootlines for the affected pages, including the former owner when a reference moves. Synchronize file reference visibility when the localized relation field uses `parent`, including TYPO3's implicit default, thanks to zottermedia-dk ([Issue #184](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/184)).
 - Preserve file metadata inheritance when translating nullable file reference fields. A reference with a `NULL` source value no longer gets an empty override, while an explicitly empty source value still clears the translated field, thanks to matin73 ([Issue #180](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/180)).
 - Show only the source of the DeepL API key in Site Configuration and the batch dialog, using the site root page for site-specific keys. Redact the key if a validation error includes it, thanks to magicsunday ([Issue #171](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/171)).
 - Reuse cached DeepL translations even when the quota is exhausted. When a cache miss requires a DeepL request, check the quota before creating a new localization, including for inline children of already translated records. If quota is exhausted, a later save can retry all configured fields ([Issue #164](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/164)).

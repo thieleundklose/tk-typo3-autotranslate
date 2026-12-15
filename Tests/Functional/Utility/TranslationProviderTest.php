@@ -15,16 +15,28 @@ use ThieleUndKlose\Autotranslate\Utility\DeeplApiHelper;
 use ThieleUndKlose\Autotranslate\Utility\Records;
 use ThieleUndKlose\Autotranslate\Utility\Translator;
 use TYPO3\CMS\Backend\Configuration\SiteTcaConfiguration;
+use TYPO3\CMS\Core\Cache\Backend\TransientMemoryBackend;
+use TYPO3\CMS\Core\Cache\CacheManager;
 use TYPO3\CMS\Core\Configuration\SiteConfiguration;
 use TYPO3\CMS\Core\Configuration\SiteWriter;
+use TYPO3\CMS\Core\Context\Context;
+use TYPO3\CMS\Core\Context\LanguageAspect;
+use TYPO3\CMS\Core\DataHandling\ReferenceIndexUpdater;
+use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Localization\LanguageServiceFactory;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
+use TYPO3\CMS\Core\Utility\RootlineUtility;
 use TYPO3\TestingFramework\Core\Functional\FunctionalTestCase;
 
 final class TranslationProviderTest extends FunctionalTestCase
 {
     protected array $coreExtensionsToLoad = ['backend', 'frontend'];
     protected array $testExtensionsToLoad = ['thieleundklose/autotranslate'];
+    protected array $configurationToUseInTestInstance = [
+        'SYS' => ['caching' => ['cacheConfigurations' => [
+            'rootline' => ['backend' => TransientMemoryBackend::class],
+        ]]],
+    ];
 
     protected function setUp(): void
     {
@@ -148,6 +160,142 @@ final class TranslationProviderTest extends FunctionalTestCase
         self::assertSame('', $localizedReference['title']);
         self::assertSame('Existing translated override', $localizedReference['description']);
         self::assertSame('', Records::getRecord('tt_content', (int)$localizedParent['uid'], 'bodytext'));
+    }
+
+    public function testReparentingALocalizedFileReferenceRefreshesBothPageIndexes(): void
+    {
+        [$translator, $localizedPageUid] = $this->setUpPageMediaTranslation('', 'parent', 1);
+        // Avoid an unrelated category save that would otherwise refresh the page index.
+        unset($GLOBALS['TCA']['pages']['columns']['categories']);
+
+        $referenceIndex = GeneralUtility::makeInstance(ReferenceIndexUpdater::class);
+        $referenceIndex->registerForUpdate('pages', 1, 0);
+        $referenceIndex->update();
+        self::assertSame([9], $this->indexedMediaUids(1));
+        self::assertSame([], $this->indexedMediaUids($localizedPageUid));
+
+        $rootlineCache = GeneralUtility::makeInstance(CacheManager::class)->getCache('rootline');
+        $rootlineCache->set('old-media-owner', true, ['pageId_1']);
+        $rootlineCache->set('new-media-owner', true, ['pageId_2']);
+        $rootlineCache->set('unaffected-page', true, ['pageId_42']);
+
+        $result = $translator->translateWithResult('pages', 2, null, '1');
+        self::assertSame('', $result->getErrorSummary());
+        self::assertSame($localizedPageUid, (int)Records::getRecord('sys_file_reference', 9, 'uid_foreign'));
+        self::assertSame([9], $this->indexedMediaUids($localizedPageUid));
+        self::assertSame([], $this->indexedMediaUids(1));
+        self::assertFalse($rootlineCache->has('old-media-owner'));
+        self::assertFalse($rootlineCache->has('new-media-owner'));
+        self::assertTrue($rootlineCache->has('unaffected-page'));
+    }
+
+    public function testHiddenFileReferenceFollowsParentWithoutTranslatedReferenceTextFields(): void
+    {
+        $this->assertHiddenFileReferenceFollowsParent('parent');
+    }
+
+    public function testHiddenFileReferenceFollowsTheImplicitParentState(): void
+    {
+        $this->assertHiddenFileReferenceFollowsParent(null);
+    }
+
+    private function assertHiddenFileReferenceFollowsParent(?string $mediaState): void
+    {
+        [$translator, $localizedPageUid] = $this->setUpPageMediaTranslation('', $mediaState);
+        unset($GLOBALS['TCA']['pages']['columns']['categories']);
+        $result = $translator->translateWithResult('pages', 2, null, '1');
+        self::assertSame('', $result->getErrorSummary());
+        self::assertSame(1, (int)Records::getRecord('sys_file_reference', 9, 'hidden'));
+        self::assertSame([9], $this->indexedMediaUids($localizedPageUid));
+        if (GeneralUtility::makeInstance(Typo3Version::class)->getMajorVersion() >= 13) {
+            $indexedHidden = $this->getConnectionPool()->getConnectionForTable('sys_refindex')->executeQuery(
+                "SELECT ref_hidden FROM sys_refindex WHERE tablename = 'pages' AND field = 'media' AND recuid = ? AND ref_uid = 9",
+                [$localizedPageUid]
+            )->fetchOne();
+            self::assertSame(1, (int)$indexedHidden);
+        }
+    }
+
+    public function testChangingFileReferenceVisibilityInvalidatesCachedRootlineMedia(): void
+    {
+        if (GeneralUtility::makeInstance(Typo3Version::class)->getMajorVersion() < 13) {
+            self::markTestSkipped('Rootline media visibility uses the reference index in TYPO3 13 and later.');
+        }
+
+        [$translator, $localizedPageUid] = $this->setUpPageMediaTranslation('', 'parent');
+        unset($GLOBALS['TCA']['pages']['columns']['categories']);
+        $referenceIndex = GeneralUtility::makeInstance(ReferenceIndexUpdater::class);
+        $referenceIndex->registerForUpdate('pages', $localizedPageUid, 0);
+        $referenceIndex->update();
+
+        $context = clone GeneralUtility::makeInstance(Context::class);
+        $context->setAspect('language', new LanguageAspect(1, 1));
+        $rootline = GeneralUtility::makeInstance(RootlineUtility::class, 2, '', $context)->get();
+        self::assertSame('9', $rootline[array_key_first($rootline)]['media']);
+
+        $result = $translator->translateWithResult('pages', 2, null, '1');
+        self::assertSame('', $result->getErrorSummary());
+        $rootline = GeneralUtility::makeInstance(RootlineUtility::class, 2, '', $context)->get();
+        self::assertSame('', $rootline[array_key_first($rootline)]['media']);
+    }
+
+    public function testCustomMediaKeepsTheLocalizedFileReferenceVisibility(): void
+    {
+        [$translator] = $this->setUpPageMediaTranslation('title', 'custom');
+        $result = $translator->translateWithResult('pages', 2, null, '1');
+        self::assertSame('', $result->getErrorSummary());
+        self::assertSame('Hallo', Records::getRecord('sys_file_reference', 9, 'title'));
+        self::assertSame(0, (int)Records::getRecord('sys_file_reference', 9, 'hidden'));
+    }
+
+    private function setUpPageMediaTranslation(string $textFields, ?string $mediaState, ?int $previousPageUid = null): array
+    {
+        $this->setUpContentForTranslation([
+            'autotranslatePagesEnabled' => true,
+            'autotranslatePagesTextfields' => 'title',
+            'autotranslatePagesFileReferences' => 'media',
+            'autotranslateSysFileReferenceTextfields' => $textFields,
+        ]);
+        $configuration = &$GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate'];
+        $configuration['additionalReferenceTables'] = 'sys_file_reference';
+        $configuration['fieldsToCopy'] = 'pi_flexform, hidden';
+
+        $translator = GeneralUtility::makeInstance(Translator::class, 2);
+        $initialResult = $translator->translateWithResult('pages', 2, null, '1');
+        self::assertSame('', $initialResult->getErrorSummary());
+        $localizedPage = Records::getRecordTranslation('pages', 2, 1);
+        self::assertIsArray($localizedPage);
+        $localizedPageUid = (int)$localizedPage['uid'];
+        Records::updateRecord('pages', 2, ['media' => 1]);
+        Records::updateRecord('pages', $previousPageUid ?? $localizedPageUid, ['media' => 1]);
+        Records::updateRecord('pages', $localizedPageUid, [
+            'l10n_state' => $mediaState === null ? '{}' : json_encode(['media' => $mediaState]),
+        ]);
+
+        $this->getConnectionPool()->getConnectionForTable('sys_file')->insert('sys_file', [
+            'uid' => 42, 'storage' => 0, 'identifier' => '/test.gif', 'name' => 'test.gif', 'type' => 2,
+        ]);
+        $references = $this->getConnectionPool()->getConnectionForTable('sys_file_reference');
+        $common = ['pid' => 2, 'tablenames' => 'pages', 'fieldname' => 'media', 'uid_local' => 42];
+        $references->insert('sys_file_reference', $common + [
+            'uid' => 8, 'uid_foreign' => 2, 'title' => 'Welcome', 'hidden' => 1,
+        ]);
+        $references->insert('sys_file_reference', $common + [
+            'uid' => 9, 'uid_foreign' => $previousPageUid ?? $localizedPageUid,
+            'sys_language_uid' => 1, 'l10n_parent' => 8, 'title' => 'Old title', 'hidden' => 0,
+        ]);
+
+        return [$translator, $localizedPageUid];
+    }
+
+    private function indexedMediaUids(int $pageUid): array
+    {
+        $rows = $this->getConnectionPool()->getConnectionForTable('sys_refindex')->executeQuery(
+            "SELECT ref_uid FROM sys_refindex WHERE tablename = 'pages' AND field = 'media' AND recuid = ? ORDER BY ref_uid",
+            [$pageUid]
+        )->fetchAllAssociative();
+
+        return array_map('intval', array_column($rows, 'ref_uid'));
     }
 
     public function testDeepLQuotaOnlyBlocksUncachedContent(): void
