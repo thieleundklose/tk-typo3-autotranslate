@@ -979,6 +979,10 @@ class Translator implements LoggerAwareInterface
         $deeplTargetLang = $this->deeplTargetLanguage($targetLanguageUid);
         if ($deeplTargetLang !== null) {
             foreach ($toTranslateObject as $field => $value) {
+                if ($value === null && $this->inheritsFileMetadata($table, (string)$field)) {
+                    continue;
+                }
+
                 if ($this->isEmptySupportedTextTranslationValue($table, (string)$field, $value)) {
                     $translatedColumns[$field] = '';
                 }
@@ -1167,6 +1171,21 @@ class Translator implements LoggerAwareInterface
     private function isEmptySupportedTextTranslationValue(string $table, string $field, $value): bool
     {
         return ($value === null || $value === '') && $this->isSupportedTextTranslationField($table, $field);
+    }
+
+    private function inheritsFileMetadata(string $table, string $field): bool
+    {
+        if ($table !== 'sys_file_reference') {
+            return false;
+        }
+
+        $config = $GLOBALS['TCA'][$table]['columns'][$field]['config'] ?? [];
+        // TYPO3 v11 declares nullable fields with eval=null.
+        $nullable = $config['nullable'] ?? GeneralUtility::inList($config['eval'] ?? '', 'null');
+
+        return $nullable
+            && ($config['mode'] ?? null) === 'useOrOverridePlaceholder'
+            && strpos($config['placeholder'] ?? '', '__row|uid_local|metadata|') === 0;
     }
 
     /**
