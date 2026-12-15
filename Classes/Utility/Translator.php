@@ -299,11 +299,12 @@ class Translator implements LoggerAwareInterface
                     ));
                 }
 
+                $localizedUid = (int)$localizedUid;
                 $localizedContents[$languageId][$recordUid] = $localizedUid;
                 $this->translateAdditionalReferences(
                     $table,
                     $recordUid,
-                    (int)$localizedContents[$languageId][$recordUid],
+                    $localizedUid,
                     (int)$languageId,
                     $parentObject,
                     $translateMode,
