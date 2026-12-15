@@ -40,6 +40,7 @@ class TranslationCacheService
      * Reuse cached results and translate missing texts in their original order.
      *
      * @param list<string> $texts
+     * @param (callable(): void)|null $beforeTranslate Runs only when the provider must translate missing texts.
      * @return list<TranslatedText>
      * @throws \UnexpectedValueException If the provider returns an invalid batch.
      */
@@ -50,7 +51,8 @@ class TranslationCacheService
         string $targetLanguage,
         bool $html = false,
         ?string $glossaryId = null,
-        ?LoggerInterface $logger = null
+        ?LoggerInterface $logger = null,
+        ?callable $beforeTranslate = null
     ): array {
         if ($texts === []) {
             return [];
@@ -83,6 +85,10 @@ class TranslationCacheService
         $partial = $this->findPartialCacheHits($texts, $sourceLanguage, $targetLanguage, $options, $readCache);
         $results = $partial['cached'];
         if ($partial['uncached'] !== []) {
+            if ($beforeTranslate !== null) {
+                $beforeTranslate();
+            }
+
             if ($logger !== null) {
                 LogUtility::log($logger, 'Translating {uncached} texts, {cached} from cache', [
                     'uncached' => count($partial['uncached']),

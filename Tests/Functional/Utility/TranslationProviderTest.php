@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace ThieleUndKlose\Autotranslate\Tests\Functional\Utility;
 
+use DeepL\TextResult;
 use Symfony\Component\DependencyInjection\Container;
 use ThieleUndKlose\Autotranslate\Service\FileMetadataTranslationService;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
 use ThieleUndKlose\Autotranslate\Translation\TranslatedText;
 use ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface;
+use ThieleUndKlose\Autotranslate\Utility\DeeplApiHelper;
 use ThieleUndKlose\Autotranslate\Utility\Records;
 use ThieleUndKlose\Autotranslate\Utility\Translator;
 use TYPO3\CMS\Backend\Configuration\SiteTcaConfiguration;
@@ -49,6 +51,63 @@ final class TranslationProviderTest extends FunctionalTestCase
 
     public function testConfiguredProviderTranslatesAndStoresPlainTextAndRichText(): void
     {
+        $this->setUpContentForTranslation();
+
+        $result = GeneralUtility::makeInstance(Translator::class, 2)->translateWithResult('tt_content', 3, null, '1');
+        self::assertSame(2, $result->getTranslatedFieldCount(), $result->getErrorSummary());
+        $translated = Records::getRecordTranslation('tt_content', 3, 1);
+        self::assertSame('Hallo', $translated['header']);
+        self::assertSame('<p><a href="https://example.test/">Willkommen</a></p>', $translated['bodytext']);
+    }
+
+    public function testDeepLQuotaOnlyBlocksUncachedContent(): void
+    {
+        $this->setUpContentForTranslation();
+        $apiKey = 'offline-test-key';
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['translationProviderClass'] = '';
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['apiKey'] = $apiKey;
+
+        $cache = GeneralUtility::makeInstance(TranslationCacheService::class);
+        $headerKey = $cache->generateCacheKey(['Welcome'], 'EN', 'DE', ['split_sentences' => true]);
+        $bodytextKey = $cache->generateCacheKey(
+            ['<p><a href="https://example.test/">Welcome</a></p>'],
+            'EN',
+            'DE',
+            ['split_sentences' => true, 'tag_handling' => 'html']
+        );
+        $cache->setCachedTranslation($headerKey, [new TextResult('Hallo', 'EN', 7)]);
+        $cache->setCachedTranslation($bodytextKey, [new TextResult('<p>Willkommen</p>', 'EN', 7)]);
+
+        $apiKeyCheckCache = new \ReflectionProperty(DeeplApiHelper::class, 'apiKeyCheckCache');
+        if (PHP_VERSION_ID < 80100) {
+            $apiKeyCheckCache->setAccessible(true);
+        }
+        $previousKeyChecks = $apiKeyCheckCache->getValue();
+        $apiKeyCheckCache->setValue(null, [$apiKey => [
+            'isValid' => true,
+            'charactersLeft' => 0,
+            'error' => null,
+            'warning' => null,
+        ]]);
+        try {
+            $translator = GeneralUtility::makeInstance(Translator::class, 2);
+            $result = $translator->translateWithResult('tt_content', 3, null, '1');
+            self::assertSame(2, $result->getTranslatedFieldCount(), $result->getErrorSummary());
+            $translated = Records::getRecordTranslation('tt_content', 3, 1);
+            self::assertSame('Hallo', $translated['header']);
+            self::assertSame('<p>Willkommen</p>', $translated['bodytext']);
+
+            Records::updateRecord('tt_content', 3, ['header' => 'New text']);
+            $result = $translator->translateWithResult('tt_content', 3, null, '1');
+            self::assertStringContainsString('DeepL API Key has no characters left: 0', $result->getErrorSummary());
+            self::assertSame('Hallo', Records::getRecordTranslation('tt_content', 3, 1)['header']);
+        } finally {
+            $apiKeyCheckCache->setValue(null, $previousKeyChecks);
+        }
+    }
+
+    private function setUpContentForTranslation(): void
+    {
         $this->importCSVDataSet(__DIR__ . '/../Fixtures/Database/pages.csv');
         $siteWriter = class_exists(SiteWriter::class) ? SiteWriter::class : SiteConfiguration::class;
         GeneralUtility::makeInstance($siteWriter)->write('provider-test', [
@@ -76,12 +135,6 @@ final class TranslationProviderTest extends FunctionalTestCase
             'header' => 'Welcome',
             'bodytext' => '<p><a href="https://example.test/">Welcome</a></p>',
         ]);
-
-        $result = GeneralUtility::makeInstance(Translator::class, 2)->translateWithResult('tt_content', 3, null, '1');
-        self::assertSame(2, $result->getTranslatedFieldCount(), $result->getErrorSummary());
-        $translated = Records::getRecordTranslation('tt_content', 3, 1);
-        self::assertSame('Hallo', $translated['header']);
-        self::assertSame('<p><a href="https://example.test/">Willkommen</a></p>', $translated['bodytext']);
     }
 
     public function testConfiguredProviderUpdatesFileMetadataWithoutADeepLKey(): void
