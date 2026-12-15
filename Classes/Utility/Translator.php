@@ -271,24 +271,15 @@ class Translator implements LoggerAwareInterface
                 }
 
                 if (!$existingTranslation) {
-                    // Legacy overrides can translate independently of the built-in providers.
-                    $translationMethod = new \ReflectionMethod($this, 'translateRecordProperties');
-                    if (
-                        !$this->providerValidated
-                        && !TranslationProviderFactory::usesCustomProvider()
-                        && $translationMethod->getDeclaringClass()->getName() === self::class
-                    ) {
-                        $this->prepareRecordTranslation($record, (int)$languageId, $mainRecordColumns, $table, true);
-                        $this->translateAdditionalReferences(
-                            $table,
-                            $recordUid,
-                            null,
-                            (int)$languageId,
-                            $parentObject,
-                            $translateMode,
-                            $referenceChangedFields
-                        );
-                    }
+                    $this->checkProviderBeforeLocalization(
+                        $table,
+                        $recordUid,
+                        (int)$languageId,
+                        $mainRecordColumns,
+                        $parentObject,
+                        $translateMode,
+                        $referenceChangedFields
+                    );
 
                     $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
                     $dataHandler->start([], []);
@@ -407,6 +398,45 @@ class Translator implements LoggerAwareInterface
         return $translationResult;
     }
 
+    private function checkProviderBeforeLocalization(
+        string $table,
+        int $recordUid,
+        int $targetLanguageUid,
+        array $columns,
+        ?DataHandler $parentObject,
+        string $translateMode,
+        ?array $changedFields,
+        array $processedReferences = []
+    ): void {
+        if ($this->providerValidated || TranslationProviderFactory::usesCustomProvider()) {
+            return;
+        }
+
+        // Legacy overrides can translate independently of the built-in providers.
+        $translationMethod = new \ReflectionMethod($this, 'translateRecordProperties');
+        if ($translationMethod->getDeclaringClass()->getName() !== self::class) {
+            return;
+        }
+
+        if ($columns !== []) {
+            $record = Records::getRecord($table, $recordUid);
+            if (is_array($record) && !self::isExcluded($table, $record)) {
+                $this->prepareRecordTranslation($record, $targetLanguageUid, $columns, $table, true);
+            }
+        }
+
+        $this->translateAdditionalReferences(
+            $table,
+            $recordUid,
+            null,
+            $targetLanguageUid,
+            $parentObject,
+            $translateMode,
+            $changedFields,
+            $processedReferences
+        );
+    }
+
     private function translateAdditionalReferences(
         string $table,
         int $recordUid,
@@ -463,7 +493,28 @@ class Translator implements LoggerAwareInterface
                         $localizedRelation,
                         $translateMode,
                         $table,
-                        $recordUid
+                        $recordUid,
+                        function () use (
+                            $referenceTable,
+                            $referenceUid,
+                            $targetLanguageUid,
+                            $columnsReference,
+                            $parentObject,
+                            $translateMode,
+                            $processedReferences
+                        ): void {
+                            $referenceUid = (int)$referenceUid;
+                            $this->checkProviderBeforeLocalization(
+                                $referenceTable,
+                                $referenceUid,
+                                $targetLanguageUid,
+                                self::$translationRun->referenceColumns($referenceTable, $referenceUid, $targetLanguageUid, $columnsReference ?? []),
+                                $parentObject,
+                                $translateMode,
+                                self::$translationRun->changedFields($referenceTable, $referenceUid, $targetLanguageUid),
+                                $processedReferences
+                            );
+                        }
                     );
 
                     if (!$checkOnly && $translatedReferenceUid === null) {
@@ -707,7 +758,8 @@ class Translator implements LoggerAwareInterface
         array $localizedRelation,
         string $translateMode,
         string $parentTable,
-        int $parentUid
+        int $parentUid,
+        callable $beforeLocalization
     ): ?int {
         $referenceTranslation = Records::getRecordTranslation($referenceTable, $referenceUid, $targetLanguageUid);
         if (empty($referenceTranslation)) {
@@ -732,6 +784,7 @@ class Translator implements LoggerAwareInterface
         }
 
         if (empty($referenceTranslation)) {
+            $beforeLocalization();
             $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
             $dataHandler->start([], []);
             $translatedReferenceUid = $dataHandler->localize($referenceTable, $referenceUid, $targetLanguageUid);

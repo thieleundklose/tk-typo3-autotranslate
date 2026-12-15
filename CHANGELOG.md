@@ -15,6 +15,7 @@
 ### Fixes
 - Reuse cached DeepL translations for records even when the quota is exhausted. Check the quota only when a cache miss requires sending text to DeepL ([Issue #164](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/164)).
 - Avoid creating an incomplete localization when a cache miss during the first translation is blocked by exhausted DeepL quota. A later save retries all configured fields.
+- Apply the same quota check before localizing new inline children of already translated records.
 - Added a TER ZIP build that includes the bundled DeepL and HTTP Discovery namespaces in the archive manifest to fix `Class "DeepL\Translator" not found` after a Classic mode installation.
 - Processed parent records before their inline children so newly localized children receive a full translation and stay linked to the translated parent. Tables configured in both `additionalTables` and `additionalReferenceTables` now translate each field at most once per target language in the same run ([Issue #170](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/170)).
 - Inline translation now respects the parent table and match fields from TCA. This prevents records from another parent table or inline field from being translated or reassigned with the current parent.
