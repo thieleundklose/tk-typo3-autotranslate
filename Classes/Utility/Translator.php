@@ -475,10 +475,19 @@ class Translator implements LoggerAwareInterface
 
                 $config = $GLOBALS['TCA'][$table]['columns'][$referenceColumn]['config'];
                 $localizedRelation = [];
+                $synchronizeFileVisibility = false;
                 if (!$checkOnly) {
                     $localizedRelation = $config['type'] === 'inline'
                         ? TranslationHelper::inlineRelationFields($config, $table, $localizedUid)
                         : [$foreignField => $localizedUid];
+                    if ($referenceTable === 'sys_file_reference') {
+                        $storedState = json_decode((string)Records::getRecord($table, $localizedUid, 'l10n_state'), true);
+                        $localizationState = State::create($table);
+                        if ($localizationState !== null && is_array($storedState)) {
+                            $localizationState->update($storedState);
+                        }
+                        $synchronizeFileVisibility = $localizationState !== null && $localizationState->isParentState($referenceColumn);
+                    }
                 }
 
                 foreach ($this->getReferenceUidsForTranslation($table, $recordUid, $referenceTable, $referenceColumn) as $referenceUid) {
@@ -494,6 +503,7 @@ class Translator implements LoggerAwareInterface
                         $translateMode,
                         $table,
                         $recordUid,
+                        $synchronizeFileVisibility,
                         function () use (
                             $referenceTable,
                             $referenceUid,
@@ -759,6 +769,7 @@ class Translator implements LoggerAwareInterface
         string $translateMode,
         string $parentTable,
         int $parentUid,
+        bool $synchronizeFileVisibility,
         callable $beforeLocalization
     ): ?int {
         $referenceTranslation = Records::getRecordTranslation($referenceTable, $referenceUid, $targetLanguageUid);
@@ -825,7 +836,7 @@ class Translator implements LoggerAwareInterface
                 $referenceTable,
                 $referenceUid,
                 $localizedRelation,
-                $isNewLocalization
+                $referenceTable === 'sys_file_reference' ? $synchronizeFileVisibility : $isNewLocalization
             )
         );
 
@@ -875,7 +886,7 @@ class Translator implements LoggerAwareInterface
         string $referenceTable,
         int $referenceUid,
         array $localizedRelation,
-        bool $isNewLocalization
+        bool $synchronizeVisibility
     ): array {
         $fields = $localizedRelation;
 
@@ -890,10 +901,9 @@ class Translator implements LoggerAwareInterface
             $fields[$translationSourceField] = $referenceUid;
         }
 
-        // Only mirror the source visibility onto a freshly created localization, and
-        // never force it visible when the source record has meanwhile disappeared.
+        // Keep the existing visibility if the source record has meanwhile disappeared.
         $disabledField = $ctrl['enablecolumns']['disabled'] ?? 'hidden';
-        if ($isNewLocalization && !isset($fields[$disabledField]) && isset($GLOBALS['TCA'][$referenceTable]['columns'][$disabledField])) {
+        if ($synchronizeVisibility && !isset($fields[$disabledField]) && isset($GLOBALS['TCA'][$referenceTable]['columns'][$disabledField])) {
             $disabledValue = Records::getRecord($referenceTable, $referenceUid, $disabledField);
             if ($disabledValue !== null) {
                 $fields[$disabledField] = (int)$disabledValue;
@@ -1078,6 +1088,10 @@ class Translator implements LoggerAwareInterface
             // add fields to copy in translation from extension configuration
             $fieldsToCopy = GeneralUtility::makeInstance(ExtensionConfiguration::class)->get('autotranslate', 'fieldsToCopy');
             $fields = $fieldsToCopy ? GeneralUtility::trimExplode(',', $fieldsToCopy, true) : [];
+            if ($table === 'sys_file_reference') {
+                $disabledField = $GLOBALS['TCA'][$table]['ctrl']['enablecolumns']['disabled'] ?? 'hidden';
+                $fields = array_diff($fields, [$disabledField]);
+            }
             foreach ($record as $field => $value) {
                 if (isset($record[$field]) && !isset($translatedColumns[$field]) && in_array($field, $fields, true)) {
                     $translatedColumns[$field] = $value;
