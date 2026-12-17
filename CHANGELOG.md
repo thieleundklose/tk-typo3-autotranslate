@@ -1,5 +1,51 @@
 # Changelog
 
+## [Unreleased]
+
+## [3.7.0] - 2026-12-15
+
+### Feature
+- Added the `translationProviderClass` setting and an interface for custom translation providers. Providers supply their own languages and credentials and can translate records, rich text and file metadata. DeepL remains the default with its existing API key and quota checks.
+- Added optional glossary support for custom providers and separated their translation and language caches by provider class and profile.
+
+### Changes
+- Renamed the site language palette to **Language Settings Autotranslate** and made the shared file metadata and batch translation labels provider-neutral.
+
+### Compatibility
+- Existing site language keys, DeepL cache entries, and SDK-based cache and glossary calls remain supported.
+
+### Fixes
+- Refresh the reference index for localized file references and invalidate cached rootlines for the affected pages, including the former owner when a reference moves. Synchronize file reference visibility when the localized relation field uses `parent`, including TYPO3's implicit default, thanks to zottermedia-dk ([Issue #184](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/184)).
+- Preserve file metadata inheritance when translating nullable file reference fields. A reference with a `NULL` source value no longer gets an empty override, while an explicitly empty source value still clears the translated field, thanks to matin73 ([Issue #180](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/180)).
+- Show only the source of the DeepL API key in Site Configuration and the batch dialog, using the site root page for site-specific keys. Redact the key if a validation error includes it, thanks to magicsunday ([Issue #171](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/171)).
+- Reuse cached DeepL translations even when the quota is exhausted. When a cache miss requires a DeepL request, check the quota before creating a new localization, including for inline children of already translated records. If quota is exhausted, a later save can retry all configured fields ([Issue #164](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/164)).
+- Added a TER ZIP build that includes the bundled DeepL and HTTP Discovery namespaces in the archive manifest to fix `Class "DeepL\Translator" not found` after a Classic mode installation.
+- Included the multipart stream builder namespace and the release version and bundled package metadata required by TYPO3 14.2 in Classic mode.
+- Processed parent records before their inline children so newly localized children receive a full translation and stay linked to the translated parent. Tables configured in both `additionalTables` and `additionalReferenceTables` now translate each field at most once per target language in the same run ([Issue #170](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/170)).
+- Inline translation now respects the parent table and match fields from TCA. This prevents records from another parent table or inline field from being translated or reassigned with the current parent.
+- Preserve the activation switch and target-language field in Site Configuration for tables listed in both `additionalTables` and `additionalReferenceTables`.
+
+### Documentation
+- Clarified how `additionalTables` and `additionalReferenceTables` work together, including target languages, exclusion settings, and inline children that are not submitted when saving the parent.
+
+## [3.6.0] - 2026-10-10
+
+### Feature
+- Added an opt-in site setting to update existing translated page slugs through TYPO3's DataHandler when translated slug source fields change, allowing EXT:redirects to update same-language subpage paths.
+- The same setting now regenerates the source page slug after a title change even without selected target languages, before updating any translated slugs.
+- Batch and manual full page translations also regenerate the source slug before updating translated page slugs.
+- Added `autotranslate:slugs:repair` to regenerate default-language page slugs and repair stale translated parent paths, with page IDs, target languages, descendant levels, and a dry-run option.
+- Registered `tx_autotranslate_log` for TYPO3's Table garbage collection Scheduler task, so administrators can choose a log retention period without a separate command.
+
+### Fixes
+- Prevented sessionless CLI DataHandler saves from failing when automatic translation reports an error or skips a record. Flash messages are no longer enqueued in CLI requests, while the hook logs errors, warnings and skipped results with record context, thanks to CybotTM ([Issue #165](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/165)).
+- Routed DataHandler hook diagnostics to `tx_autotranslate_log` so they appear alongside the extension's existing logs and follow the same retention policy.
+- Batch runs now treat both `NULL` and an empty string in `tx_autotranslate_batch_item.error` as no error, so eligible items are no longer skipped with "No translation to run!". New backend items default to an empty error string, and existing `NULL` values can be read safely, thanks to xerc ([Issue #162](https://github.com/thieleundklose/tk-typo3-autotranslate/issues/162)).
+
+### Upgrade Notes
+- Flush TYPO3 caches after deployment so the updated DataHandler logger configuration is loaded. Apply TYPO3's database schema update to add the index on `tx_autotranslate_log.time_micro`. Existing log entries need no data migration. An existing all-tables garbage collection task will delete entries older than 180 days on its next run.
+- Existing due batch items with `error IS NULL` may be processed by the next batch run if they meet the other selection criteria; they need no data migration.
+
 ## [3.5.0] - 2026-09-06
 
 ### Fixes

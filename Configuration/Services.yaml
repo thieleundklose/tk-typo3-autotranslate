@@ -9,12 +9,19 @@ services:
     exclude:
       - '../Classes/Backend/ContextMenu/*'
       - '../Classes/Event/*'
+      - '../Classes/Translation/*'
 
   ThieleUndKlose\Autotranslate\Command\BatchTranslation:
     tags:
       - name: console.command
         command: "autotranslate:batch:run"
         description: "Command for automatic translation of a number of elements."
+
+  ThieleUndKlose\Autotranslate\Command\RepairPageSlugs:
+    tags:
+      - name: console.command
+        command: "autotranslate:slugs:repair"
+        description: "Regenerate default-language page slugs and repair translated parent paths."
 
   ThieleUndKlose\Autotranslate\TsConfig\Loader:
     public: true

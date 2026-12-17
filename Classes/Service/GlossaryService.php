@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace ThieleUndKlose\Autotranslate\Service;
 
 use DeepL\Translator;
+use ThieleUndKlose\Autotranslate\Translation\DeepLTranslationProvider;
+use ThieleUndKlose\Autotranslate\Translation\GlossaryTranslationProviderInterface;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Domain\Repository\PageRepository;
@@ -14,31 +16,34 @@ use WebVision\Deepltranslate\Glossary\Domain\Dto\Glossary;
 
 final class GlossaryService
 {
-
     /**
-     * @param string $sourceLanguage
-     * @param string $targetLanguage
-     * @param integer $pageId
-     * @param Translator $translator
+     * Find a glossary using the existing DeepL SDK entry point.
      *
-     * @return ?Glossary
-     *
-     * @throws Exception
-     * @throws SiteNotFoundException
+     * @throws \DeepL\DeepLException If the DeepL glossary lookup fails.
+     * @throws \TYPO3\CMS\Core\Exception\SiteNotFoundException If the site cannot be resolved.
      * @throws \Doctrine\DBAL\Exception
      */
-    public function getGlossary(
+    public function getGlossary(string $sourceLanguage, string $targetLanguage, int $pageId, Translator $translator): ?Glossary
+    {
+        return $this->getGlossaryForProvider($sourceLanguage, $targetLanguage, $pageId, new DeepLTranslationProvider($translator));
+    }
+
+    /**
+     * Find a WebVision glossary for the page's site and language pair whose ID
+     * is available from the translation provider.
+     *
+     * @throws \DeepL\DeepLException If the DeepL glossary lookup fails.
+     * @throws \TYPO3\CMS\Core\Exception\SiteNotFoundException If the site cannot be resolved.
+     * @throws \Doctrine\DBAL\Exception
+     */
+    public function getGlossaryForProvider(
         string $sourceLanguage,
         string $targetLanguage,
         int $pageId,
-        Translator $translator
+        GlossaryTranslationProviderInterface $provider
     ): ?Glossary {
-        // Only consider glossary IDs that still exist in DeepL; local rows can outlive remote glossaries.
-        $glossaries = $translator->listGlossaries();
-        $glossaryIds = array_values(array_filter(
-            array_map(static fn($glossary): string => (string)$glossary->glossaryId, $glossaries),
-            static fn(string $glossaryId): bool => $glossaryId !== ''
-        ));
+        // Local rows can outlive remote glossaries.
+        $glossaryIds = $provider->getGlossaryIds();
 
         if (empty($glossaryIds)) {
             return null;

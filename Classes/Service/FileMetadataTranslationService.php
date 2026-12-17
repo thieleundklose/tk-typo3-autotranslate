@@ -16,13 +16,12 @@ declare(strict_types=1);
 
 namespace ThieleUndKlose\Autotranslate\Service;
 
-use DeepL\TranslateTextOptions;
+use ThieleUndKlose\Autotranslate\Translation\TranslationProviderFactory;
 use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerAwareTrait;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use ThieleUndKlose\Autotranslate\Hooks\DataHandler as AutotranslateDataHandlerHook;
-use ThieleUndKlose\Autotranslate\Utility\DeeplApiHelper;
 use ThieleUndKlose\Autotranslate\Utility\LogUtility;
 use ThieleUndKlose\Autotranslate\Utility\Records;
 use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
@@ -39,7 +38,7 @@ class FileMetadataTranslationService implements LoggerAwareInterface
      * Translate configured sys_file_metadata fields into selected target languages.
      *
      * File metadata is global FAL data and does not have a reliable page/site
-     * context. Therefore source and target DeepL languages are resolved from the
+     * context. Therefore source and target language codes are resolved from the
      * explicit extension configuration mapping instead of TYPO3 site settings.
      *
      * @param string[]|null $changedFields
@@ -91,24 +90,25 @@ class FileMetadataTranslationService implements LoggerAwareInterface
         }
 
         $apiKey = $this->extensionConfigurationValue('apiKey', null);
-        if (!is_string($apiKey) || trim($apiKey) === '') {
+        $apiKey = is_string($apiKey) && trim($apiKey) !== '' ? $apiKey : null;
+        if ($apiKey === null && !TranslationProviderFactory::usesCustomProvider()) {
             $this->log('Skipping sys_file_metadata translation because no DeepL API key is configured.', [], LogUtility::MESSAGE_WARNING);
             return;
         }
 
-        $apiKeyDetails = DeeplApiHelper::checkApiKey($apiKey);
-        if (!$apiKeyDetails['isValid'] || !empty($apiKeyDetails['error'])) {
-            $this->log('Skipping sys_file_metadata translation because the DeepL API key is not valid: {error}', [
-                'error' => $apiKeyDetails['error'] ?? 'unknown error',
+        $providerStatus = TranslationProviderFactory::checkConfiguration($apiKey);
+        if (!$providerStatus['isValid'] || !empty($providerStatus['error'])) {
+            $message = TranslationProviderFactory::usesCustomProvider()
+                ? 'Skipping sys_file_metadata translation because the provider is not configured correctly: {error}'
+                : 'Skipping sys_file_metadata translation because the DeepL API key is not valid: {error}';
+            $this->log($message, [
+                'error' => $providerStatus['error'] ?? 'unknown error',
             ], LogUtility::MESSAGE_WARNING);
             return;
         }
 
-        $translator = DeeplApiHelper::createTranslator($apiKey);
+        $provider = TranslationProviderFactory::create($apiKey);
         $cacheService = GeneralUtility::makeInstance(TranslationCacheService::class);
-        $options = [
-            TranslateTextOptions::SPLIT_SENTENCES => true,
-        ];
 
         foreach ($targetLanguageUids as $targetLanguageUid) {
             $targetLanguage = $languageMapping[$targetLanguageUid] ?? null;
@@ -128,18 +128,16 @@ class FileMetadataTranslationService implements LoggerAwareInterface
                 continue;
             }
 
-            $translatedColumns = $this->translateValues(
-                $toTranslate,
+            $translations = $cacheService->translate(
+                $provider,
+                array_values($toTranslate),
                 $sourceLanguage,
-                $targetLanguage,
-                $options,
-                $translator,
-                $cacheService
+                $targetLanguage
             );
-
-            if ($translatedColumns === []) {
-                continue;
-            }
+            $translatedColumns = array_combine(array_keys($toTranslate), array_map(
+                static fn ($translation): string => $translation->text,
+                $translations
+            ));
 
             $translatedColumns['autotranslate_last'] = time();
             Records::updateRecord(self::TABLE, $localizedUid, $translatedColumns);
@@ -258,44 +256,6 @@ class FileMetadataTranslationService implements LoggerAwareInterface
 
             return (int)$localizedUid;
         });
-    }
-
-    /**
-     * Translate all metadata values for one target language and preserve field names.
-     *
-     * The same cache mechanism as regular record translations is used to avoid
-     * repeated DeepL requests for unchanged metadata.
-     *
-     * @return array<string, string>
-     */
-    private function translateValues(
-        array $toTranslate,
-        string $sourceLanguage,
-        string $targetLanguage,
-        array $options,
-        \DeepL\Translator $translator,
-        TranslationCacheService $cacheService
-    ): array {
-        $texts = array_values($toTranslate);
-        $cacheKey = $cacheService->generateCacheKey($texts, $sourceLanguage, $targetLanguage, $options);
-        $result = $cacheService->getCachedTranslation($cacheKey);
-
-        if ($result === null) {
-            $result = $translator->translateText($texts, $sourceLanguage, $targetLanguage, $options);
-            $cacheService->setCachedTranslation($cacheKey, $result);
-            $cacheService->cacheIndividualTranslations($texts, $result, $sourceLanguage, $targetLanguage, $options);
-        }
-
-        $translatedColumns = [];
-        $fields = array_keys($toTranslate);
-        foreach ($result as $index => $translation) {
-            if ($translation === null || !isset($fields[$index])) {
-                continue;
-            }
-            $translatedColumns[$fields[$index]] = $translation->text;
-        }
-
-        return $translatedColumns;
     }
 
     /**

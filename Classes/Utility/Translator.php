@@ -16,7 +16,6 @@ declare(strict_types=1);
 
 namespace ThieleUndKlose\Autotranslate\Utility;
 
-use DeepL\TranslateTextOptions;
 use TYPO3\CMS\Core\Database\Connection;
 use TYPO3\CMS\Core\Database\ConnectionPool;
 use TYPO3\CMS\Core\Database\RelationHandler;
@@ -29,9 +28,11 @@ use Psr\EventDispatcher\EventDispatcherInterface;
 use ThieleUndKlose\Autotranslate\Event\AfterTranslateEvent;
 use ThieleUndKlose\Autotranslate\Service\GlossaryService;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
+use ThieleUndKlose\Autotranslate\Translation\GlossaryTranslationProviderInterface;
+use ThieleUndKlose\Autotranslate\Translation\TranslationProviderFactory;
+use ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface;
 use ThieleUndKlose\Autotranslate\ValueObject\TranslationResult;
 use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
-use WebVision\Deepltranslate\Glossary\Domain\Dto\Glossary;
 
 class Translator implements LoggerAwareInterface
 {
@@ -45,6 +46,19 @@ class Translator implements LoggerAwareInterface
     const TRANSLATE_MODE_UPDATE_ONLY = 'update_only';
     const TRANSLATE_MODE_CREATE_ONLY = 'create_only';
 
+    private static ?TranslationRun $translationRun = null;
+
+    public static function withTranslationRun(callable $operation, ?TranslationRun $run = null)
+    {
+        $previous = self::$translationRun;
+        self::$translationRun = $run ?? $previous ?? new TranslationRun();
+        try {
+            return $operation();
+        } finally {
+            self::$translationRun = $previous;
+        }
+    }
+
     public $languages = [];
     public $siteLanguages = [];
     protected $apiKey = null;
@@ -52,12 +66,9 @@ class Translator implements LoggerAwareInterface
     protected $glossaryService = null;
     private EventDispatcherInterface $eventDispatcher;
 
-    /**
-     * Cached DeepL checkApiKey() result for this Translator instance.
-     * Populated on the first actual DeepL invocation and reused for all
-     * subsequent ones so cron runs only hit the usage endpoint once.
-     */
-    private ?array $deeplApiKeyDetails = null;
+    /** Provider status cached on the first request for uncached texts. */
+    private ?array $providerStatus = null;
+    private bool $providerValidated = false;
 
     private int $translatedFieldCount = 0;
 
@@ -97,26 +108,27 @@ class Translator implements LoggerAwareInterface
         string $translateMode = self::TRANSLATE_MODE_BOTH,
         ?array $changedFields = null
     ): void {
-        $this->lastTranslationResult = $this->performTranslation(
-            $table,
-            $recordUid,
-            $parentObject,
-            $languagesToTranslate,
-            $translateMode,
-            $changedFields
-        );
+        $this->lastTranslationResult = self::withTranslationRun(function () use ($table, $recordUid, $parentObject, $languagesToTranslate, $translateMode, $changedFields) {
+            return $this->performTranslation(
+                $table,
+                $recordUid,
+                $parentObject,
+                $languagesToTranslate,
+                $translateMode,
+                $changedFields
+            );
+        });
     }
 
     /**
      * Translate the loaded record and report the number of translated fields.
      *
      * Batch processing uses this method to distinguish successful translations
-     * from records that were skipped or produced no DeepL result. The existing
-     * translate() method intentionally remains void for backwards compatibility.
+     * from records that were skipped or produced no translation result.
      *
      * @param string[]|null $changedFields
      * @return TranslationResult
-     * @throws \Throwable If target configuration, localization or DeepL translation fails.
+     * @throws \Throwable If target configuration, localization or translation fails.
      */
     public function translateWithResult(
         string $table,
@@ -178,7 +190,7 @@ class Translator implements LoggerAwareInterface
         }
 
         // exit if record is marked for exclude
-        if ($record[self::AUTOTRANSLATE_EXCLUDE] === 1) {
+        if (self::isExcluded($table, $record)) {
             return TranslationResult::skipped(sprintf('Record %s:%d is excluded from automatic translation.', $table, $recordUid));
         }
 
@@ -203,6 +215,23 @@ class Translator implements LoggerAwareInterface
         if ($languageIds === []) {
             return TranslationResult::skipped('No target language was selected for translation.');
         }
+
+        // Batch and manual full translations do not pass through the source-page DataHandler hook.
+        if (
+            $table === 'pages'
+            && $changedFields === null
+            && (bool)TranslationHelper::siteConfigurationValue($this->pageId, ['autotranslatePagesUpdateSlug'])
+            && SlugUtility::usesTranslatedFields(
+                SlugUtility::slugFields('pages') ?? [],
+                array_intersect_key($record, array_flip($columns))
+            )
+        ) {
+            $slug = SlugUtility::generateSlug($record, 'pages', 'slug');
+            if ($slug !== null) {
+                SlugUtility::updatePageSlug($recordUid, $slug);
+            }
+        }
+
         foreach ($languageIds as $languageId) {
             $localizedContents[$languageId] = [];
 
@@ -214,10 +243,12 @@ class Translator implements LoggerAwareInterface
 
             try {
                 $existingTranslation = Records::getRecordTranslation($table, $recordUid, (int)$languageId);
-                $mainRecordColumns = $existingTranslation
+                $existedBefore = self::$translationRun->existed($table, $recordUid, (int)$languageId, (bool)$existingTranslation);
+                $mainRecordColumns = $existedBefore
                     ? TranslationHelper::filterChangedTranslatableColumns($columns, $changedFields)
                     : $columns;
-                $referenceChangedFields = $existingTranslation ? $changedFields : null;
+                $referenceChangedFields = $existedBefore ? $changedFields : null;
+                $mainRecordColumns = self::$translationRun->pending($table, $recordUid, (int)$languageId, $mainRecordColumns);
 
                 if ($translateMode === self::TRANSLATE_MODE_UPDATE_ONLY && !$existingTranslation) {
                     LogUtility::log($this->logger, 'No Translation of {table} with uid {uid} because mode "update only".', [
@@ -231,18 +262,28 @@ class Translator implements LoggerAwareInterface
                 $deeplTargetLanguage = $this->deeplTargetLanguage((int)$languageId);
                 if ($deeplTargetLanguage === null || trim($deeplTargetLanguage) === '') {
                     throw new \RuntimeException(sprintf(
-                        'No DeepL target language is configured for site language %d.',
+                        'No translation target language is configured for site language %d.',
                         (int)$languageId
                     ));
                 }
 
-                if ($this->hasDeepLTranslationWork($record, $table, (int)$languageId, $mainRecordColumns, $parentObject, $translateMode, $referenceChangedFields)) {
-                    $this->ensureValidApiKey();
+                $translatedFieldsBefore = $this->translatedFieldCount;
+                if (self::$translationRun->pending($table, $recordUid, (int)$languageId, $columns) !== $columns) {
+                    // The same record may already have been translated through its parent.
+                    $translationResult->markAsAssumedSuccessful();
                 }
 
-                $translatedFieldsBefore = $this->translatedFieldCount;
-
                 if (!$existingTranslation) {
+                    $this->checkProviderBeforeLocalization(
+                        $table,
+                        $recordUid,
+                        (int)$languageId,
+                        $mainRecordColumns,
+                        $parentObject,
+                        $translateMode,
+                        $referenceChangedFields
+                    );
+
                     $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
                     $dataHandler->start([], []);
                     $localizedUid = $dataHandler->localize($table, $recordUid, $languageId);
@@ -258,11 +299,12 @@ class Translator implements LoggerAwareInterface
                     ));
                 }
 
+                $localizedUid = (int)$localizedUid;
                 $localizedContents[$languageId][$recordUid] = $localizedUid;
                 $this->translateAdditionalReferences(
                     $table,
                     $recordUid,
-                    (int)$localizedContents[$languageId][$recordUid],
+                    $localizedUid,
                     (int)$languageId,
                     $parentObject,
                     $translateMode,
@@ -282,9 +324,14 @@ class Translator implements LoggerAwareInterface
 
                 if (count($translatedColumns) > 0) {
                     Records::updateRecord($table, $localizedUid, $translatedColumns);
+                    self::$translationRun->complete($table, $recordUid, (int)$languageId, array_keys($translatedColumns));
                 }
 
-                if (!$existingTranslation) {
+                if (!$existingTranslation || (
+                    $table === 'pages'
+                    && (bool)TranslationHelper::siteConfigurationValue($this->pageId, ['autotranslatePagesUpdateSlug'])
+                    && SlugUtility::usesTranslatedFields(SlugUtility::slugFields($table) ?? [], $translatedColumns, $existingTranslation)
+                )) {
                     $this->generateSlugs($table, $localizedUid);
                 }
 
@@ -302,7 +349,7 @@ class Translator implements LoggerAwareInterface
                     } elseif ($mainRecordColumns === []) {
                         $skippedReason = sprintf('No configured translatable fields were changed for table %s.', $table);
                     } else {
-                        $skippedReason = 'No non-empty field values were translated by DeepL.';
+                        $skippedReason = 'No non-empty field values were translated.';
                     }
 
                     $logType = $columns === []
@@ -355,16 +402,61 @@ class Translator implements LoggerAwareInterface
         return $translationResult;
     }
 
+    private function checkProviderBeforeLocalization(
+        string $table,
+        int $recordUid,
+        int $targetLanguageUid,
+        array $columns,
+        ?DataHandler $parentObject,
+        string $translateMode,
+        ?array $changedFields,
+        array $processedReferences = []
+    ): void {
+        if ($this->providerValidated || TranslationProviderFactory::usesCustomProvider()) {
+            return;
+        }
+
+        // Legacy overrides can translate independently of the built-in providers.
+        $translationMethod = new \ReflectionMethod($this, 'translateRecordProperties');
+        if ($translationMethod->getDeclaringClass()->getName() !== self::class) {
+            return;
+        }
+
+        if ($columns !== []) {
+            $record = Records::getRecord($table, $recordUid);
+            if (is_array($record) && !self::isExcluded($table, $record)) {
+                $this->prepareRecordTranslation($record, $targetLanguageUid, $columns, $table, true);
+            }
+        }
+
+        $this->translateAdditionalReferences(
+            $table,
+            $recordUid,
+            null,
+            $targetLanguageUid,
+            $parentObject,
+            $translateMode,
+            $changedFields,
+            $processedReferences
+        );
+    }
+
     private function translateAdditionalReferences(
         string $table,
         int $recordUid,
-        int $localizedUid,
+        ?int $localizedUid,
         int $targetLanguageUid,
         ?DataHandler $parentObject,
         string $translateMode,
         ?array $changedFields = null,
         array $processedReferences = []
     ): void {
+        // A missing target UID means this pass only checks provider availability.
+        $checkOnly = $localizedUid === null;
+        if ($checkOnly && $this->providerValidated) {
+            return;
+        }
+
         $processedKey = $table . ':' . $recordUid . ':' . $targetLanguageUid;
         if (isset($processedReferences[$processedKey])) {
             return;
@@ -385,32 +477,79 @@ class Translator implements LoggerAwareInterface
                     continue;
                 }
 
+                $config = $GLOBALS['TCA'][$table]['columns'][$referenceColumn]['config'];
+                $localizedRelation = [];
+                $synchronizeFileVisibility = false;
+                if (!$checkOnly) {
+                    $localizedRelation = $config['type'] === 'inline'
+                        ? TranslationHelper::inlineRelationFields($config, $table, $localizedUid)
+                        : [$foreignField => $localizedUid];
+                    if ($referenceTable === 'sys_file_reference') {
+                        $storedState = json_decode((string)Records::getRecord($table, $localizedUid, 'l10n_state'), true);
+                        $localizationState = State::create($table);
+                        if ($localizationState !== null && is_array($storedState)) {
+                            $localizationState->update($storedState);
+                        }
+                        $synchronizeFileVisibility = $localizationState !== null && $localizationState->isParentState($referenceColumn);
+                    }
+                }
+
                 foreach ($this->getReferenceUidsForTranslation($table, $recordUid, $referenceTable, $referenceColumn) as $referenceUid) {
                     if (!$this->shouldProcessReferenceColumn($changedFields, $referenceColumn, $referenceTable, (int)$referenceUid, $parentObject)) {
                         continue;
                     }
 
-                    $translatedReferenceUid = $this->ensureLocalizedInlineReferenceRecord(
+                    $translatedReferenceUid = $checkOnly ? null : $this->ensureLocalizedInlineReferenceRecord(
                         $referenceTable,
                         (int)$referenceUid,
                         $targetLanguageUid,
-                        $foreignField,
-                        $localizedUid,
+                        $localizedRelation,
                         $translateMode,
                         $table,
-                        $recordUid
+                        $recordUid,
+                        $synchronizeFileVisibility,
+                        function () use (
+                            $referenceTable,
+                            $referenceUid,
+                            $targetLanguageUid,
+                            $columnsReference,
+                            $parentObject,
+                            $translateMode,
+                            $processedReferences
+                        ): void {
+                            $referenceUid = (int)$referenceUid;
+                            $this->checkProviderBeforeLocalization(
+                                $referenceTable,
+                                $referenceUid,
+                                $targetLanguageUid,
+                                self::$translationRun->referenceColumns($referenceTable, $referenceUid, $targetLanguageUid, $columnsReference ?? []),
+                                $parentObject,
+                                $translateMode,
+                                self::$translationRun->changedFields($referenceTable, $referenceUid, $targetLanguageUid),
+                                $processedReferences
+                            );
+                        }
                     );
 
-                    if ($translatedReferenceUid === null) {
+                    if (!$checkOnly && $translatedReferenceUid === null) {
                         continue;
                     }
 
                     if (!empty($columnsReference)) {
-                        $recordReference = $this->getReferenceRecordForTranslation($referenceTable, (int)$referenceUid, $parentObject);
-                        if (is_array($recordReference)) {
-                            $translatedColumns = $this->translateRecordProperties($recordReference, $targetLanguageUid, $columnsReference, $referenceTable, $translatedReferenceUid);
-                            if (count($translatedColumns)) {
-                                Records::updateRecord($referenceTable, $translatedReferenceUid, $translatedColumns);
+                        $recordReference = $this->getReferenceRecordForTranslation($referenceTable, (int)$referenceUid);
+                        if (is_array($recordReference) && !self::isExcluded($referenceTable, $recordReference)) {
+                            $pendingColumns = self::$translationRun->referenceColumns($referenceTable, (int)$referenceUid, $targetLanguageUid, $columnsReference);
+                            if ($checkOnly) {
+                                $this->prepareRecordTranslation($recordReference, $targetLanguageUid, $pendingColumns, $referenceTable, true);
+                                if ($this->providerValidated) {
+                                    return;
+                                }
+                            } else {
+                                $translatedColumns = $this->translateRecordProperties($recordReference, $targetLanguageUid, $pendingColumns, $referenceTable, $translatedReferenceUid);
+                                if (count($translatedColumns)) {
+                                    Records::updateRecord($referenceTable, $translatedReferenceUid, $translatedColumns);
+                                    self::$translationRun->complete($referenceTable, (int)$referenceUid, $targetLanguageUid, array_keys($translatedColumns));
+                                }
                             }
                         }
                     }
@@ -422,22 +561,27 @@ class Translator implements LoggerAwareInterface
                         $targetLanguageUid,
                         $parentObject,
                         $translateMode,
-                        null,
+                        self::$translationRun->changedFields($referenceTable, (int)$referenceUid, $targetLanguageUid),
                         $processedReferences
                     );
+                    if ($checkOnly && $this->providerValidated) {
+                        return;
+                    }
                 }
             }
         }
     }
 
-    private function getReferenceRecordForTranslation(string $referenceTable, int $referenceUid, ?DataHandler $parentObject): ?array
+    private function getReferenceRecordForTranslation(string $referenceTable, int $referenceUid): ?array
     {
-        if ($parentObject !== null && isset($parentObject->datamap[$referenceTable][$referenceUid])) {
-            return $parentObject->datamap[$referenceTable][$referenceUid];
-        }
+        $record = Records::getRecord($referenceTable, $referenceUid);
+        return is_array($record) ? $record : null;
+    }
 
-        $recordReference = Records::getRecord($referenceTable, $referenceUid);
-        return is_array($recordReference) ? $recordReference : null;
+    private static function isExcluded(string $table, array $record): bool
+    {
+        return in_array($table, TranslationHelper::tablesToTranslate(), true)
+            && (int)($record[self::AUTOTRANSLATE_EXCLUDE] ?? 0) === 1;
     }
 
     private function shouldProcessReferenceColumn(
@@ -625,11 +769,12 @@ class Translator implements LoggerAwareInterface
         string $referenceTable,
         int $referenceUid,
         int $targetLanguageUid,
-        string $foreignField,
-        int $localizedParentUid,
+        array $localizedRelation,
         string $translateMode,
         string $parentTable,
-        int $parentUid
+        int $parentUid,
+        bool $synchronizeFileVisibility,
+        callable $beforeLocalization
     ): ?int {
         $referenceTranslation = Records::getRecordTranslation($referenceTable, $referenceUid, $targetLanguageUid);
         if (empty($referenceTranslation)) {
@@ -637,8 +782,7 @@ class Translator implements LoggerAwareInterface
                 $referenceTable,
                 $referenceUid,
                 $targetLanguageUid,
-                $foreignField,
-                $localizedParentUid
+                $localizedRelation
             );
         }
 
@@ -655,6 +799,7 @@ class Translator implements LoggerAwareInterface
         }
 
         if (empty($referenceTranslation)) {
+            $beforeLocalization();
             $dataHandler = GeneralUtility::makeInstance(DataHandler::class);
             $dataHandler->start([], []);
             $translatedReferenceUid = $dataHandler->localize($referenceTable, $referenceUid, $targetLanguageUid);
@@ -666,8 +811,7 @@ class Translator implements LoggerAwareInterface
                         $referenceTable,
                         $referenceUid,
                         $targetLanguageUid,
-                        $foreignField,
-                        $localizedParentUid
+                        $localizedRelation
                     );
                 }
                 if (!empty($referenceTranslation)) {
@@ -695,9 +839,8 @@ class Translator implements LoggerAwareInterface
             $this->buildInlineReferenceLocalizationUpdateFields(
                 $referenceTable,
                 $referenceUid,
-                $foreignField,
-                $localizedParentUid,
-                $isNewLocalization
+                $localizedRelation,
+                $referenceTable === 'sys_file_reference' ? $synchronizeFileVisibility : $isNewLocalization
             )
         );
 
@@ -708,8 +851,7 @@ class Translator implements LoggerAwareInterface
         string $referenceTable,
         int $referenceUid,
         int $targetLanguageUid,
-        string $foreignField,
-        int $localizedParentUid
+        array $localizedRelation
     ): ?array {
         $sourceRecord = Records::getRecord($referenceTable, $referenceUid);
         if (!is_array($sourceRecord)) {
@@ -717,10 +859,7 @@ class Translator implements LoggerAwareInterface
         }
 
         $columns = $GLOBALS['TCA'][$referenceTable]['columns'] ?? [];
-        $constraints = [
-            'sys_language_uid' => $targetLanguageUid,
-            $foreignField => $localizedParentUid,
-        ];
+        $constraints = ['sys_language_uid' => $targetLanguageUid] + $localizedRelation;
 
         $ctrl = $GLOBALS['TCA'][$referenceTable]['ctrl'] ?? [];
         $parentField = $ctrl['transOrigPointerField'] ?? null;
@@ -731,10 +870,10 @@ class Translator implements LoggerAwareInterface
         if (isset($columns['deleted'])) {
             $constraints['deleted'] = 0;
         }
-        if (isset($columns['parenttable']) && isset($sourceRecord['parenttable'])) {
+        if (!isset($constraints['parenttable']) && isset($columns['parenttable'], $sourceRecord['parenttable'])) {
             $constraints['parenttable'] = $sourceRecord['parenttable'];
         }
-        if (isset($columns['sorting']) && isset($sourceRecord['sorting'])) {
+        if (!isset($constraints['sorting']) && isset($columns['sorting'], $sourceRecord['sorting'])) {
             $constraints['sorting'] = $sourceRecord['sorting'];
         }
 
@@ -750,13 +889,10 @@ class Translator implements LoggerAwareInterface
     private function buildInlineReferenceLocalizationUpdateFields(
         string $referenceTable,
         int $referenceUid,
-        string $foreignField,
-        int $localizedParentUid,
-        bool $isNewLocalization
+        array $localizedRelation,
+        bool $synchronizeVisibility
     ): array {
-        $fields = [
-            $foreignField => $localizedParentUid,
-        ];
+        $fields = $localizedRelation;
 
         $ctrl = $GLOBALS['TCA'][$referenceTable]['ctrl'] ?? [];
         $parentField = $ctrl['transOrigPointerField'] ?? null;
@@ -769,10 +905,9 @@ class Translator implements LoggerAwareInterface
             $fields[$translationSourceField] = $referenceUid;
         }
 
-        // Only mirror the source visibility onto a freshly created localization, and
-        // never force it visible when the source record has meanwhile disappeared.
+        // Keep the existing visibility if the source record has meanwhile disappeared.
         $disabledField = $ctrl['enablecolumns']['disabled'] ?? 'hidden';
-        if ($isNewLocalization && isset($GLOBALS['TCA'][$referenceTable]['columns'][$disabledField])) {
+        if ($synchronizeVisibility && !isset($fields[$disabledField]) && isset($GLOBALS['TCA'][$referenceTable]['columns'][$disabledField])) {
             $disabledValue = Records::getRecord($referenceTable, $referenceUid, $disabledField);
             if ($disabledValue !== null) {
                 $fields[$disabledField] = (int)$disabledValue;
@@ -836,20 +971,17 @@ class Translator implements LoggerAwareInterface
     }
 
     /**
-     * This function translates the given object properties
-     *
-     * @param array $record
-     * @param int $targetLanguageUid
-     * @param array $columns
-     * @param string $table
-     * @param int $localizedUid
-     * @return array
+     * Prepare text values before applying translated record fields or dispatching events.
      */
-    public function translateRecordProperties(array $record, int $targetLanguageUid, array $columns, string $table, int $localizedUid): array
-    {
-        // create translation array from source record by keys from fielmap
+    private function prepareRecordTranslation(
+        array $record,
+        int $targetLanguageUid,
+        array $columns,
+        string $table,
+        bool $checkOnly = false
+    ): array {
         $translatedColumns = [];
-        $deepLTranslatedFields = [];
+        $translatedFields = [];
 
         $toTranslateObject = array_intersect_key($record, array_flip($columns));
         $toTranslate = array_filter(
@@ -861,87 +993,109 @@ class Translator implements LoggerAwareInterface
         $deeplTargetLang = $this->deeplTargetLanguage($targetLanguageUid);
         if ($deeplTargetLang !== null) {
             foreach ($toTranslateObject as $field => $value) {
+                if ($value === null && $this->inheritsFileMetadata($table, (string)$field)) {
+                    continue;
+                }
+
                 if ($this->isEmptySupportedTextTranslationValue($table, (string)$field, $value)) {
                     $translatedColumns[$field] = '';
                 }
             }
         }
 
+        $result = null;
+        $glossaryId = null;
         if (count($toTranslate) > 0 && $deeplTargetLang !== null) {
-            $this->ensureValidApiKey();
+            $provider = TranslationProviderFactory::create($this->apiKey);
+
+            if ($provider instanceof GlossaryTranslationProviderInterface && $deeplSourceLang && $deeplTargetLang && TranslationHelper::glossaryEnabled($this->pageId)) {
+                $glossary = $this->glossaryService->getGlossaryForProvider($deeplSourceLang, $deeplTargetLang, $this->pageId, $provider);
+                $glossaryId = $glossary !== null ? $glossary->glossaryId : null;
+            }
+
+            foreach (array_keys($toTranslate) as $field) {
+                if (!$this->isSupportedFlexFormTranslationField($table, (string)$field)) {
+                    continue;
+                }
+
+                $translatedFlexForm = $this->translateFlexForm(
+                    $record,
+                    $table,
+                    (string)$field,
+                    $deeplSourceLang,
+                    $deeplTargetLang,
+                    $provider,
+                    $glossaryId,
+                    $checkOnly
+                );
+                if ($translatedFlexForm !== null) {
+                    $translatedColumns[$field] = $translatedFlexForm;
+                    $translatedFields[$field] = true;
+                }
+                unset($toTranslate[$field]);
+            }
+
+            $toTranslate = $this->extractAndReplaceTranslatableHtmlAttributes($toTranslate);
+            $result = empty($toTranslate) ? [] : $this->translateItems($record, $table, $toTranslate, $deeplSourceLang, $deeplTargetLang, $provider, $glossaryId, null, $checkOnly);
         }
 
+        $keys = array_keys($toTranslate);
+        if (!empty($result)) {
+            $translatedAttributes = [];
+            foreach ($result as $k => $v) {
+                // Skip null values to prevent str_replace errors
+                if ($v === null) {
+                    continue;
+                }
+
+                $field = $keys[$k];
+                if (strpos($field, '__ATTR__') === 0) {
+                    $translatedAttributes[$field] = $v->text;
+                }
+            }
+
+            foreach ($result as $k => $v) {
+                // Skip null values to prevent str_replace errors
+                if ($v === null) {
+                    continue;
+                }
+
+                $field = $keys[$k];
+                if (strpos($field, '__ATTR__') === 0) {
+                    continue;
+                }
+                $translatedValue = $this->restoreTranslatedHtmlAttributes($v->text, $translatedAttributes);
+                $translatedColumns[$field] = $translatedValue;
+                $translatedFields[$field] = true;
+            }
+        }
+
+        return [$translatedColumns, $translatedFields, $deeplSourceLang, $deeplTargetLang, $toTranslate, $result];
+    }
+
+    /**
+     * This function translates the given object properties
+     *
+     * @param array $record
+     * @param int $targetLanguageUid
+     * @param array $columns
+     * @param string $table
+     * @param int $localizedUid
+     * @return array
+     */
+    public function translateRecordProperties(array $record, int $targetLanguageUid, array $columns, string $table, int $localizedUid): array
+    {
         try {
-            // prepare translated record with source record
-            // create translation array from source record by keys from fielmap
-            $result = null;
-            $glossary = null;
-            if (count($toTranslate) > 0 && $deeplTargetLang !== null) {
-                $translator = DeeplApiHelper::createTranslator($this->apiKey);
-
-                // get optional glossary from handled by 3rd party extension
-                if ($deeplSourceLang && $deeplTargetLang && TranslationHelper::glossaryEnabled($this->pageId)) {
-                    $glossary = $this->glossaryService->getGlossary($deeplSourceLang, $deeplTargetLang, $this->pageId, $translator);
-                }
-
-                foreach (array_keys($toTranslate) as $field) {
-                    if (!$this->isSupportedFlexFormTranslationField($table, (string)$field)) {
-                        continue;
-                    }
-
-                    $translatedFlexForm = $this->translateFlexForm(
-                        $record,
-                        $table,
-                        (string)$field,
-                        $deeplSourceLang,
-                        $deeplTargetLang,
-                        $glossary
-                    );
-                    if ($translatedFlexForm !== null) {
-                        $translatedColumns[$field] = $translatedFlexForm;
-                        $deepLTranslatedFields[$field] = true;
-                    }
-                    unset($toTranslate[$field]);
-                }
-
-                $toTranslate = $this->extractAndReplaceTranslatableHtmlAttributes($toTranslate);
-                $result = empty($toTranslate) ? [] : $this->translateItems($record, $table, $toTranslate, $deeplSourceLang, $deeplTargetLang, $glossary);
-            }
-
-            $keys = array_keys($toTranslate);
-            if (!empty($result)) {
-                $translatedAttributes = [];
-                foreach ($result as $k => $v) {
-                    // Skip null values to prevent str_replace errors
-                    if ($v === null) {
-                        continue;
-                    }
-
-                    $field = $keys[$k];
-                    if (strpos($field, '__ATTR__') === 0) {
-                        $translatedAttributes[$field] = $v->text;
-                    }
-                }
-
-                foreach ($result as $k => $v) {
-                    // Skip null values to prevent str_replace errors
-                    if ($v === null) {
-                        continue;
-                    }
-
-                    $field = $keys[$k];
-                    if (strpos($field, '__ATTR__') === 0) {
-                        continue;
-                    }
-                    $translatedValue = $this->restoreTranslatedHtmlAttributes($v->text, $translatedAttributes);
-                    $translatedColumns[$field] = $translatedValue;
-                    $deepLTranslatedFields[$field] = true;
-                }
-            }
+            [$translatedColumns, $translatedFields, $deeplSourceLang, $deeplTargetLang, $toTranslate, $result] =
+                $this->prepareRecordTranslation($record, $targetLanguageUid, $columns, $table);
 
             // add fields to copy in translation from extension configuration
             $fieldsToCopy = GeneralUtility::makeInstance(ExtensionConfiguration::class)->get('autotranslate', 'fieldsToCopy');
             $fields = $fieldsToCopy ? GeneralUtility::trimExplode(',', $fieldsToCopy, true) : [];
+            if ($table === 'sys_file_reference') {
+                $disabledField = $GLOBALS['TCA'][$table]['ctrl']['enablecolumns']['disabled'] ?? 'hidden';
+                $fields = array_diff($fields, [$disabledField]);
+            }
             foreach ($record as $field => $value) {
                 if (isset($record[$field]) && !isset($translatedColumns[$field]) && in_array($field, $fields, true)) {
                     $translatedColumns[$field] = $value;
@@ -967,9 +1121,9 @@ class Translator implements LoggerAwareInterface
                 }
             }
 
-            $translatedFieldCount = count(array_intersect_key($translatedColumns, $deepLTranslatedFields));
+            $translatedFieldCount = count(array_intersect_key($translatedColumns, $translatedFields));
             if ($translatedFieldCount > 0) {
-                // Only stamp records for which DeepL produced at least one translated value.
+                // Only stamp records with at least one translated value.
                 $translatedColumns[self::AUTOTRANSLATE_LAST] = time();
                 $this->translatedFieldCount += $translatedFieldCount;
 
@@ -1037,8 +1191,23 @@ class Translator implements LoggerAwareInterface
         return ($value === null || $value === '') && $this->isSupportedTextTranslationField($table, $field);
     }
 
+    private function inheritsFileMetadata(string $table, string $field): bool
+    {
+        if ($table !== 'sys_file_reference') {
+            return false;
+        }
+
+        $config = $GLOBALS['TCA'][$table]['columns'][$field]['config'] ?? [];
+        // TYPO3 v11 declares nullable fields with eval=null.
+        $nullable = $config['nullable'] ?? GeneralUtility::inList($config['eval'] ?? '', 'null');
+
+        return $nullable
+            && ($config['mode'] ?? null) === 'useOrOverridePlaceholder'
+            && strpos($config['placeholder'] ?? '', '__row|uid_local|metadata|') === 0;
+    }
+
     /**
-     * Checks whether a configured field can enter the DeepL translation pipeline.
+     * Checks whether the configured field contains a supported text value.
      *
      * Regular TCA text fields are limited to `input` and `text` fields without
      * integer evaluation. TCA `type=flex` columns are accepted here as containers;
@@ -1124,101 +1293,15 @@ class Translator implements LoggerAwareInterface
         }
     }
 
-    private function hasDeepLTranslationWork(
-        array $record,
-        string $table,
-        int $targetLanguageUid,
-        array $columns,
-        ?DataHandler $parentObject,
-        string $translateMode,
-        ?array $changedFields = null
-    ): bool {
-        if ($this->recordHasDeepLTranslationWork($record, $table, $targetLanguageUid, $columns)) {
-            return true;
-        }
-
-        return $this->referencesHaveDeepLTranslationWork($record, $table, (int)$record['uid'], $targetLanguageUid, $parentObject, $translateMode, $changedFields);
-    }
-
-    private function referencesHaveDeepLTranslationWork(
-        array $record,
-        string $table,
-        int $recordUid,
-        int $targetLanguageUid,
-        ?DataHandler $parentObject,
-        string $translateMode,
-        ?array $changedFields = null,
-        array $processedReferences = []
-    ): bool {
-        $processedKey = $table . ':' . $recordUid . ':' . $targetLanguageUid;
-        if (isset($processedReferences[$processedKey])) {
-            return false;
-        }
-        $processedReferences[$processedKey] = true;
-
-        foreach (TranslationHelper::additionalReferenceTables() as $referenceTable) {
-            $columnsReference = TranslationHelper::translationTextfields($this->pageId, $referenceTable);
-            $autotranslateReferences = TranslationHelper::translationReferenceColumns($this->pageId, $table, $referenceTable);
-            if (empty($autotranslateReferences)) {
-                continue;
-            }
-
-            foreach ($autotranslateReferences as $referenceColumn) {
-                foreach ($this->getReferenceUidsForTranslation($table, $recordUid, $referenceTable, $referenceColumn) as $referenceUid) {
-                    if (!$this->shouldProcessReferenceColumn($changedFields, $referenceColumn, $referenceTable, (int)$referenceUid, $parentObject)) {
-                        continue;
-                    }
-
-                    $referenceTranslation = Records::getRecordTranslation($referenceTable, (int)$referenceUid, $targetLanguageUid);
-                    if ($translateMode === self::TRANSLATE_MODE_UPDATE_ONLY && empty($referenceTranslation)) {
-                        continue;
-                    }
-
-                    $recordReference = $this->getReferenceRecordForTranslation($referenceTable, (int)$referenceUid, $parentObject);
-
-                    if (!is_array($recordReference)) {
-                        continue;
-                    }
-
-                    if (!empty($columnsReference) && $this->recordHasDeepLTranslationWork($recordReference, $referenceTable, $targetLanguageUid, $columnsReference)) {
-                        return true;
-                    }
-
-                    if ($this->referencesHaveDeepLTranslationWork($recordReference, $referenceTable, (int)$referenceUid, $targetLanguageUid, $parentObject, $translateMode, null, $processedReferences)) {
-                        return true;
-                    }
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private function recordHasDeepLTranslationWork(array $record, string $table, int $targetLanguageUid, array $columns): bool
-    {
-        if ($this->deeplTargetLanguage($targetLanguageUid) === null) {
-            return false;
-        }
-
-        $toTranslateObject = array_intersect_key($record, array_flip($columns));
-        $toTranslate = array_filter(
-            $toTranslateObject,
-            fn($value, $field) => $this->isSupportedTextTranslationValue($table, (string)$field, $value),
-            ARRAY_FILTER_USE_BOTH
-        );
-
-        return count($toTranslate) > 0;
-    }
-
     private function getReferenceUidsForTranslation(string $table, int $recordUid, string $referenceTable, string $referenceColumn): array
     {
-        $type = $GLOBALS['TCA'][$table]['columns'][$referenceColumn]['config']['type'] ?? null;
+        $config = $GLOBALS['TCA'][$table]['columns'][$referenceColumn]['config'] ?? [];
         $foreignField = $this->getForeignFieldForReferenceColumn($table, $referenceColumn, $referenceTable);
         if ($foreignField === null) {
             return [];
         }
 
-        switch ($type) {
+        switch ($config['type'] ?? null) {
             case 'file':
                 return Records::getRecords($referenceTable, 'uid', [
                     "{$foreignField} = " . $recordUid,
@@ -1228,17 +1311,8 @@ class Translator implements LoggerAwareInterface
                     "fieldname = '{$referenceColumn}'",
                 ]);
             case 'inline':
-                $constraints = [
-                    "{$foreignField} = " . $recordUid,
-                    "deleted = 0",
-                    "sys_language_uid = 0",
-                ];
-
-                if (isset($GLOBALS['TCA'][$referenceTable]['columns']['fieldname'])) {
-                    $constraints[] = "fieldname = '{$referenceColumn}'";
-                }
-
-                return Records::getRecords($referenceTable, 'uid', $constraints);
+                $relationFields = TranslationHelper::inlineRelationFields($config, $table, $recordUid);
+                return Records::getRecords($referenceTable, 'uid', ['deleted = 0', 'sys_language_uid = 0'], $relationFields);
         }
 
         return [];
@@ -1260,22 +1334,29 @@ class Translator implements LoggerAwareInterface
     }
 
     /**
-     * Validate the configured DeepL API key exactly once per Translator
-     * instance and re-use the cached usage details on every subsequent
-     * DeepL invocation. Throws RuntimeException if the key is unusable.
+     * Reuse the provider status for subsequent records in this run.
+     *
+     * @throws \RuntimeException If the provider configuration is invalid or the DeepL quota is exhausted.
      */
-    private function ensureValidApiKey(): void
+    private function ensureProviderIsConfigured(): void
     {
-        if ($this->deeplApiKeyDetails === null) {
-            $this->deeplApiKeyDetails = DeeplApiHelper::checkApiKey($this->apiKey);
+        if ($this->providerValidated) {
+            return;
         }
 
-        $details = $this->deeplApiKeyDetails;
+        if ($this->providerStatus === null) {
+            $this->providerStatus = TranslationProviderFactory::checkConfiguration($this->apiKey);
+        }
+
+        $details = $this->providerStatus;
         if ($details['error']) {
-            LogUtility::log($this->logger, 'DeepL API Key is not valid: {error}', [
+            $message = TranslationProviderFactory::usesCustomProvider()
+                ? 'Translation provider is not configured correctly'
+                : 'DeepL API Key is not valid';
+            LogUtility::log($this->logger, $message . ': {error}', [
                 'error' => $details['error']
             ], LogUtility::MESSAGE_ERROR);
-            throw new \RuntimeException('DeepL API Key is not valid: ' . $details['error']);
+            throw new \RuntimeException($message . ': ' . $details['error']);
         }
         if (!empty($details['warning'])) {
             LogUtility::log($this->logger, 'DeepL API warning: {warning}', [
@@ -1294,15 +1375,16 @@ class Translator implements LoggerAwareInterface
             ], LogUtility::MESSAGE_ERROR);
             throw new \RuntimeException('DeepL API Key has no characters left: ' . $details['charactersLeft']);
         }
+
+        $this->providerValidated = true;
     }
 
     /**
      * Translates supported child values inside one FlexForm XML column.
      *
-     * Only child fields allowed by the resolved FlexForm data structure are sent
-     * to DeepL. Plain `input` and `text` values are translated as text, while
-     * richtext-enabled `text` values are translated with HTML handling via the
-     * explicit richtext map passed to translateItems().
+     * The resolved FlexForm data structure determines which child fields are
+     * sent to the configured provider. Plain `input` and `text` fields use
+     * text mode. Richtext-enabled fields use HTML mode.
      *
      * Returns null when the column is empty, invalid, has no supported child
      * fields, or no child value was translated.
@@ -1313,7 +1395,9 @@ class Translator implements LoggerAwareInterface
         string $columnName,
         ?string $deeplSourceLang,
         string $deeplTargetLang,
-        ?Glossary $glossary
+        TranslationProviderInterface $provider,
+        ?string $glossaryId,
+        bool $checkOnly
     ): ?string {
         if (empty($record[$columnName]) || !is_string($record[$columnName])) {
             return null;
@@ -1353,8 +1437,10 @@ class Translator implements LoggerAwareInterface
                 $translationInput,
                 $deeplSourceLang,
                 $deeplTargetLang,
-                $glossary,
-                [$fieldName => $isRichtext]
+                $provider,
+                $glossaryId,
+                [$fieldName => $isRichtext],
+                $checkOnly
             );
             if (!empty($translationResult[0])) {
                 $translatedValue = $translationResult[0]->text;
@@ -1562,7 +1648,7 @@ class Translator implements LoggerAwareInterface
     }
 
     /**
-     * Checks whether a FlexForm child value should be sent to DeepL.
+     * Checks whether a FlexForm child value contains translatable content.
      *
      * Empty and numeric scalar values are skipped. HTML-like values are only
      * accepted for richtext-enabled child fields so non-richtext configuration
@@ -1580,7 +1666,7 @@ class Translator implements LoggerAwareInterface
     /**
      * Translates a batch of text values while preserving the original field order.
      *
-     * Richtext fields are translated separately with DeepL HTML handling. The
+     * Richtext fields are translated separately with HTML handling. The
      * optional richtext map is used for virtual FlexForm child field names that
      * do not exist as real TCA columns.
      */
@@ -1590,22 +1676,12 @@ class Translator implements LoggerAwareInterface
         array $toTranslate,
         ?string $deeplSourceLang,
         string $deeplTargetLang,
-        ?Glossary $glossary,
-        ?array $richtextMap = null
+        TranslationProviderInterface $provider,
+        ?string $glossaryId,
+        ?array $richtextMap = null,
+        bool $checkOnly = false
     ): array
     {
-        $translator = DeeplApiHelper::createTranslator($this->apiKey);
-        $baseOptions = [
-            TranslateTextOptions::SPLIT_SENTENCES => true,
-        ];
-
-        if ($glossary) {
-            $baseOptions[TranslateTextOptions::GLOSSARY] = $glossary->glossaryId;
-        }
-        $htmlOptions = array_merge($baseOptions, [
-            TranslateTextOptions::TAG_HANDLING => 'html',
-        ]);
-
         $richtextMap = $richtextMap ?? $this->mapRichtextFields($toTranslate, $table, $record);
 
         $toTranslateText = [];
@@ -1619,32 +1695,37 @@ class Translator implements LoggerAwareInterface
             }
         }
 
-        // Translation Cache Service
-        $cacheService = GeneralUtility::makeInstance(\ThieleUndKlose\Autotranslate\Service\TranslationCacheService::class);
+        $cacheService = GeneralUtility::makeInstance(TranslationCacheService::class);
+        $beforeTranslate = function () use ($checkOnly): bool {
+            $this->ensureProviderIsConfigured();
+            return !$checkOnly;
+        };
 
-        // Translate Text Fields with Cache
         $translatedTextFields = [];
         if (!empty($toTranslateText)) {
-            $translatedTextFields = $this->translateWithCache(
+            $translatedTextFields = $cacheService->translate(
+                $provider,
                 array_values($toTranslateText),
                 $deeplSourceLang,
                 $deeplTargetLang,
-                $baseOptions,
-                $translator,
-                $cacheService
+                false,
+                $glossaryId,
+                $checkOnly ? null : $this->logger,
+                $beforeTranslate
             );
         }
 
-        // Translate HTML Fields with Cache
         $translatedHtmlFields = [];
         if (!empty($toTranslateHtml)) {
-            $translatedHtmlFields = $this->translateWithCache(
+            $translatedHtmlFields = $cacheService->translate(
+                $provider,
                 array_values($toTranslateHtml),
                 $deeplSourceLang,
                 $deeplTargetLang,
-                $htmlOptions,
-                $translator,
-                $cacheService
+                true,
+                $glossaryId,
+                $checkOnly ? null : $this->logger,
+                $beforeTranslate
             );
         }
 
@@ -1664,85 +1745,6 @@ class Translator implements LoggerAwareInterface
         }
 
         return $mergedResults;
-    }
-
-    /**
-     * Translate texts with caching support
-     */
-    private function translateWithCache(
-        array $texts,
-        ?string $sourceLang,
-        string $targetLang,
-        array $options,
-        \DeepL\Translator $translator,
-        TranslationCacheService $cacheService
-    ): array {
-        if (empty($texts)) {
-            return [];
-        }
-
-        // Check for complete cache hit first
-        $completeCacheKey = $cacheService->generateCacheKey($texts, $sourceLang, $targetLang, $options);
-        $completeCache = $cacheService->getCachedTranslation($completeCacheKey);
-
-        if ($completeCache !== null) {
-            LogUtility::log($this->logger, 'Complete cache hit for {count} texts', ['count' => count($texts)]);
-            return $completeCache;
-        }
-
-        // Check for partial cache hits
-        $partialCache = $cacheService->getPartialCacheHits($texts, $sourceLang, $targetLang, $options);
-
-        $finalResults = array_fill(0, count($texts), null);
-
-        // Fill cached results
-        foreach ($partialCache['cached'] as $index => $result) {
-            $finalResults[$index] = $result;
-        }
-
-        // Translate uncached texts
-        if (!empty($partialCache['uncached'])) {
-            LogUtility::log($this->logger, 'Translating {uncached} texts, {cached} from cache', [
-                'uncached' => count($partialCache['uncached']),
-                'cached' => count($partialCache['cached'])
-            ]);
-
-            $freshTranslations = $translator->translateText(
-                $partialCache['uncached'],
-                $sourceLang,
-                $targetLang,
-                $options
-            );
-
-            // Fill fresh results and cache them individually
-            foreach ($freshTranslations as $resultIndex => $result) {
-                $originalIndex = $partialCache['mapping'][$resultIndex];
-                $finalResults[$originalIndex] = $result;
-            }
-
-            // Cache individual translations
-            $cacheService->cacheIndividualTranslations(
-                $partialCache['uncached'],
-                $freshTranslations,
-                $sourceLang,
-                $targetLang,
-                $options
-            );
-        }
-
-        // Cache complete result (filter out null values to prevent cache corruption)
-        $validResults = array_filter($finalResults, fn($result) => $result !== null);
-        if (count($validResults) === count($finalResults)) {
-            // Only cache if all results are valid
-            $cacheService->setCachedTranslation($completeCacheKey, $finalResults);
-        } else {
-            LogUtility::log($this->logger, 'Not caching complete result due to null values: {valid}/{total}', [
-                'valid' => count($validResults),
-                'total' => count($finalResults)
-            ]);
-        }
-
-        return $finalResults;
     }
 
     /**
@@ -1961,7 +1963,13 @@ class Translator implements LoggerAwareInterface
             }
 
             if (!empty($fieldsToUpdate)) {
-                Records::updateRecord($table, $uid, $fieldsToUpdate);
+                if ($table === 'pages' && isset($fieldsToUpdate['slug'])) {
+                    SlugUtility::updatePageSlug($uid, $fieldsToUpdate['slug']);
+                    unset($fieldsToUpdate['slug']);
+                }
+                if ($fieldsToUpdate !== []) {
+                    Records::updateRecord($table, $uid, $fieldsToUpdate);
+                }
             }
         }
     }

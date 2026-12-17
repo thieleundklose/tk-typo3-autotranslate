@@ -10,6 +10,7 @@ use ThieleUndKlose\Autotranslate\Domain\Repository\BatchItemRepository;
 use ThieleUndKlose\Autotranslate\Domain\Repository\LogRepository;
 use ThieleUndKlose\Autotranslate\Service\BatchTranslationService;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
+use ThieleUndKlose\Autotranslate\Translation\TranslationProviderFactory;
 use ThieleUndKlose\Autotranslate\Utility\FlashMessageUtility;
 use ThieleUndKlose\Autotranslate\Utility\LogUtility;
 use ThieleUndKlose\Autotranslate\Utility\PageUtility;
@@ -553,27 +554,20 @@ class BatchTranslationBaseController extends ActionController
 
     protected function addDeeplApiKeyInfoMessage(): void
     {
-        $apiKeyDetails = \ThieleUndKlose\Autotranslate\Utility\TranslationHelper::apiKey($this->pageUid ?? null);
+        $apiKeyDetails = TranslationHelper::apiKey($this->pageUid ?? null);
         $apiKey = $apiKeyDetails['key'] ?? null;
 
-        $this->deeplApiKeyDetails = \ThieleUndKlose\Autotranslate\Utility\DeeplApiHelper::checkApiKey($apiKey);
+        $this->deeplApiKeyDetails = TranslationProviderFactory::checkConfiguration($apiKey);
 
-        if ($apiKey) {
-            $maskedApiKey = '';
-            $count = 0;
-            for ($i = 0; $i < strlen($apiKey); $i++) {
-                $char = $apiKey[$i];
-                if ($char === '-') {
-                    $maskedApiKey .= '-';
-                } elseif ($count < 20) {
-                    $maskedApiKey .= '*';
-                    $count++;
-                } else {
-                    $maskedApiKey .= $char;
-                }
+        if (TranslationProviderFactory::usesCustomProvider()) {
+            if ($this->deeplApiKeyDetails['error']) {
+                $this->addFlashMessage(
+                    'Translation provider',
+                    $this->deeplApiKeyDetails['error'],
+                    FlashMessageUtility::adjustSeverityForTypo3Version(FlashMessageUtility::MESSAGE_ERROR)
+                );
             }
-        } else {
-            $maskedApiKey = '(not set)';
+            return;
         }
 
         $description = [];
@@ -589,13 +583,15 @@ class BatchTranslationBaseController extends ActionController
             $description[] = trim($usage) . ' Characters';
         }
         if ($this->deeplApiKeyDetails['error']) {
-            $description[] = $this->deeplApiKeyDetails['error'];
+            $description[] = $apiKey
+                ? str_replace($apiKey, '[redacted]', $this->deeplApiKeyDetails['error'])
+                : $this->deeplApiKeyDetails['error'];
             $messageType = FlashMessageUtility::adjustSeverityForTypo3Version(FlashMessageUtility::MESSAGE_ERROR);
         }
 
         if (!empty($description)) {
             $this->addFlashMessage(
-                'DeepL API Key: ' . $maskedApiKey,
+                'DeepL API Key: ' . ($apiKeyDetails['source'] ?? '(not set)'),
                 implode(PHP_EOL, $description),
                 $messageType
             );

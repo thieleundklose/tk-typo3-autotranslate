@@ -1,37 +1,45 @@
 <?php
 
-use ThieleUndKlose\Autotranslate\Utility\DeeplApiHelper;
+use ThieleUndKlose\Autotranslate\Translation\TranslationProviderFactory;
 use TYPO3\CMS\Core\Site\SiteFinder;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use ThieleUndKlose\Autotranslate\Utility\TranslationHelper;
+use ThieleUndKlose\Autotranslate\Utility\SlugUtility;
 use TYPO3\CMS\Core\Utility\ExtensionManagementUtility;
 
-$siteConfiguration = isset($_REQUEST['site']) ? GeneralUtility::makeInstance(SiteFinder::class)->getSiteByIdentifier($_REQUEST['site'])->getConfiguration(): null;
+$configuredSite = isset($_REQUEST['site'])
+    ? GeneralUtility::makeInstance(SiteFinder::class)->getSiteByIdentifier($_REQUEST['site'])
+    : null;
+$siteConfiguration = $configuredSite !== null ? $configuredSite->getConfiguration() : null;
 
 $palettes = [];
 
-$deeplAuthKeyDescription = ['Enter your generated API key or generate a new one at https://www.deepl.com/account/'];
+$usesCustomProvider = TranslationProviderFactory::usesCustomProvider();
+$deeplAuthKeyDescription = [$usesCustomProvider
+    ? 'AutoTranslate uses the configured translation provider.'
+    : 'Enter your generated API key or generate a new one at https://www.deepl.com/account/'];
 
 if (!empty($siteConfiguration['deeplAuthKey'])) {
-    $source = null;
+    $source = 'Site configuration (root page ' . $configuredSite->getRootPageId() . ')';
     $apiKey = $siteConfiguration['deeplAuthKey'];
 } else {
     list('key' => $apiKey, 'source' => $source) = TranslationHelper::apiKey();
 }
 
-$deeplApiKeyDetails = DeeplApiHelper::checkApiKey($apiKey);
-if ($source) {
-    $maskedApiKey = str_repeat('*', 20) . substr($apiKey, 20);
-    $deeplAuthKeyDescription[] = 'Defined: ' . $source . ' (' . $maskedApiKey . ')';
+$providerStatus = TranslationProviderFactory::checkConfiguration($apiKey);
+if ($source && !$usesCustomProvider) {
+    $deeplAuthKeyDescription[] = 'Defined: ' . $source;
 }
-if ($deeplApiKeyDetails['usage']) {
-    $usage = $deeplApiKeyDetails['usage'];
+if ($providerStatus['usage']) {
+    $usage = $providerStatus['usage'];
     $usage = str_replace(PHP_EOL, ' ', $usage);
     $usage = str_replace('Characters: ', '', $usage);
     $deeplAuthKeyDescription[] = $usage. ' Characters';
 }
-if ($deeplApiKeyDetails['error']) {
-    $deeplAuthKeyDescription[] = $deeplApiKeyDetails['error'];
+if ($providerStatus['error']) {
+    $deeplAuthKeyDescription[] = $apiKey && !$usesCustomProvider
+        ? str_replace($apiKey, '[redacted]', $providerStatus['error'])
+        : $providerStatus['error'];
 }
 
 // add deepl auth key
@@ -41,7 +49,8 @@ $GLOBALS['SiteConfiguration']['site']['columns']['deeplAuthKey'] = [
     'config' => [
         'type' => 'input',
         'size' => 50,
-        'eval' => 'trim'
+        'eval' => 'trim',
+        'readOnly' => $usesCustomProvider,
     ],
 ];
 $palettes['deeplAuthKey'] = ['showitem' => 'deeplAuthKey'];
@@ -106,6 +115,20 @@ foreach ($tablesToTranslate as $table) {
     ];
     $additionalFields[] = $fieldname;
 
+    if ($table === 'pages' && !empty(SlugUtility::slugFields('pages'))) {
+        $GLOBALS['SiteConfiguration']['site']['columns']['autotranslatePagesUpdateSlug'] = [
+            'label' => 'Update source and translated page slugs when their titles change',
+            'description' => 'Regenerates the source page slug when a slug generator field changes, even without selected translation languages, and during batch translation of page titles. Updates translated slugs after translation. Uses TYPO3 DataHandler so EXT:redirects can update subpage paths. Existing custom slugs may be replaced.',
+            'config' => [
+                'type' => 'check',
+                'renderType' => 'checkboxToggle',
+                'default' => 0,
+                'items' => [[0 => '', 1 => '']],
+            ],
+        ];
+        $additionalFields[] = 'autotranslatePagesUpdateSlug';
+    }
+
     // only show if there are textfields to translate
     if (!empty(TranslationHelper::unusedTranslateableColumns($table, '', TranslationHelper::COLUMNS_TRANSLATEABLE_GROUP_TEXTFIELD))) {
         $fieldname = TranslationHelper::configurationFieldname($table,'textfields');
@@ -149,6 +172,10 @@ foreach ($tablesToTranslate as $table) {
 
 $referenceTablesToTranslate = TranslationHelper::additionalReferenceTables();
 foreach ($referenceTablesToTranslate as $table) {
+    if (in_array($table, $tablesToTranslate, true)) {
+        continue;
+    }
+
     $tableUpperCamelCase = GeneralUtility::underscoredToUpperCamelCase($table);
     $additionalFields = [];
 
@@ -195,23 +222,23 @@ $GLOBALS['SiteConfiguration']['site']['palettes'] = array_merge($GLOBALS['SiteCo
 $showItem = ',--palette--;;' . implode(',--palette--;;', array_keys($palettes));
 $GLOBALS['SiteConfiguration']['site']['types']['0']['showitem'] .= ', --div--;Autotranslate' . $showItem;
 
-// settings for deepl translation source
+// Settings for the source language
 $deeplSourceLangItems = [];
 
-if (!$deeplApiKeyDetails['isValid']) {
-    $deeplSourceLangItems[] = ['Please define valid DeepL api key first', ''];
+if (!$providerStatus['isValid']) {
+    $deeplSourceLangItems[] = [$usesCustomProvider ? 'Check the translation provider settings' : 'Please define valid DeepL api key first', ''];
 } else {
     $deeplSourceLangItems[] = ['Please Choose'];
     $deeplSourceLangItems = array_merge(
         $deeplSourceLangItems,
-        DeepLApiHelper::getCachedLanguages($apiKey, 'source')
+        TranslationProviderFactory::getCachedLanguages($apiKey, 'source')
     );
 }
 
 $GLOBALS['SiteConfiguration']['site_language']['columns']['deeplSourceLang'] = [
-    'label' => 'Source language (Iso code)',
+    'label' => 'Source language (ISO code)',
     'displayCond' => 'FIELD:languageId:=:0',
-    'description' => 'Select the source language for DeepL translations. The automatic language detection may be inaccurate for individual words.',
+    'description' => 'Select the source language for translations. The automatic language detection may be inaccurate for individual words.',
     'config' => [
         'type' => 'select',
         'renderType' => 'selectSingle',
@@ -219,26 +246,26 @@ $GLOBALS['SiteConfiguration']['site_language']['columns']['deeplSourceLang'] = [
         'minitems' => 0,
         'maxitems' => 1,
         'size' => 1,
-        'readOnly' => !$deeplApiKeyDetails['isValid'] || count($deeplSourceLangItems) === 1,
+        'readOnly' => !$providerStatus['isValid'] || count($deeplSourceLangItems) === 1,
     ],
 ];
 
-// settings for deepl translation target
+// Settings for the target language
 $deeplTargetLangItems = [];
-if (!$deeplApiKeyDetails['isValid']) {
-    $deeplTargetLangItems[] = ['Please define valid DeepL api key first', ''];
+if (!$providerStatus['isValid']) {
+    $deeplTargetLangItems[] = [$usesCustomProvider ? 'Check the translation provider settings' : 'Please define valid DeepL api key first', ''];
 } else {
     $deeplTargetLangItems[] = ['Please Choose'];
     $deeplTargetLangItems = array_merge(
         $deeplTargetLangItems,
-        DeepLApiHelper::getCachedLanguages($apiKey, 'target')
+        TranslationProviderFactory::getCachedLanguages($apiKey, 'target')
     );
 }
 
 $GLOBALS['SiteConfiguration']['site_language']['columns']['deeplTargetLang'] = [
-    'label' => 'Target language (Iso code)',
+    'label' => 'Target language (ISO code)',
     'displayCond' => 'FIELD:languageId:>:0',
-    'description' => 'Select the target language into which DeepL should translate.',
+    'description' => 'Select the target language for translations.',
     'config' => [
         'type' => 'select',
         'renderType' => 'selectSingle',
@@ -246,7 +273,7 @@ $GLOBALS['SiteConfiguration']['site_language']['columns']['deeplTargetLang'] = [
         'minitems' => 0,
         'maxitems' => 1,
         'size' => 1,
-        'readOnly' => !$deeplApiKeyDetails['isValid'] || count($deeplTargetLangItems) === 1,
+        'readOnly' => !$providerStatus['isValid'] || count($deeplTargetLangItems) === 1,
     ],
 ];
 
@@ -256,6 +283,6 @@ $GLOBALS['SiteConfiguration']['site_language']['palettes']['autotranslate'] = [
 
 $GLOBALS['SiteConfiguration']['site_language']['types']['1']['showitem'] = str_replace(
     '--palette--;;default,',
-    '--palette--;;default, --palette--;LLL:EXT:autotranslate/Resources/Private/Language/locallang.xlf:site_configuration.deepl.title;autotranslate,',
+    '--palette--;;default, --palette--;LLL:EXT:autotranslate/Resources/Private/Language/locallang.xlf:site_configuration.language.title;autotranslate,',
     $GLOBALS['SiteConfiguration']['site_language']['types']['1']['showitem']
 );
