@@ -33,7 +33,7 @@ DeepL autotranslator is a powerful tool for editors with many features, especial
 
 | Autotranslate | TYPO3     | PHP          | DeepL PHP | Notes                                     |
 |---------------|-----------|--------------|-----------|-------------------------------------------|
-| 3.x           | 12 - 14   | 8.1 - 8.5.99 | 1.5 - 1.x | BatchTranslation now for none admin users |
+| 3.x           | 12 - 14   | 8.1 - 8.6.99 | 1.5 - 1.x | BatchTranslation now for none admin users |
 | 2.x           | 11 - 13   | 7.4 - 8.4.99 | 1.4 - 1.x | Previous release path                     |
 | 1.x           | 10 - 13   | 7.4 - 8.3.99 | 1.4       |
 
