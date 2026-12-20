@@ -16,17 +16,19 @@ final class TranslationRun
         $this->changes[$table][$uid] = $fields;
     }
 
-    public function changedFields(string $table, int $uid, int $language): ?array
-    {
-        return $this->existed($table, $uid, $language, false)
-            ? ($this->changes[$table][$uid] ?? null)
-            : null;
-    }
+    public function changedFields(
+        string $table,
+        int $uid,
+        int $language,
+        bool $exists = false,
+        ?array $defaultChanges = null
+    ): ?array {
+        if (!$this->existed($table, $uid, $language, $exists)) {
+            return null;
+        }
 
-    public function referenceColumns(string $table, int $uid, int $language, array $columns): array
-    {
-        $columns = TranslationHelper::filterChangedTranslatableColumns($columns, $this->changedFields($table, $uid, $language));
-        return $this->pending($table, $uid, $language, $columns);
+        $changes = $this->changes[$table] ?? [];
+        return array_key_exists($uid, $changes) ? $changes[$uid] : $defaultChanges;
     }
 
     public function rememberExisting(string $table, int $uid, int $language, bool $exists): void

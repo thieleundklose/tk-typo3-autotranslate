@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixes
+- Preserve manually corrected translations on inline child records when their source text is unchanged during a parent record save, including when the child form is collapsed. Thanks to magicsunday ([PR #172](https://github.com/thieleundklose/tk-typo3-autotranslate/pull/172)).
+
 ## [2.13.0] - 2026-12-15
 
 ### Feature

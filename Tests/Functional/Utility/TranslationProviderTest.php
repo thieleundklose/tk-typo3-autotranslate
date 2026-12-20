@@ -21,6 +21,7 @@ use TYPO3\CMS\Core\Configuration\SiteConfiguration;
 use TYPO3\CMS\Core\Configuration\SiteWriter;
 use TYPO3\CMS\Core\Context\Context;
 use TYPO3\CMS\Core\Context\LanguageAspect;
+use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\DataHandling\ReferenceIndexUpdater;
 use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Localization\LanguageServiceFactory;
@@ -246,6 +247,49 @@ final class TranslationProviderTest extends FunctionalTestCase
         self::assertSame('', $result->getErrorSummary());
         self::assertSame('Hallo', Records::getRecord('sys_file_reference', 9, 'title'));
         self::assertSame(0, (int)Records::getRecord('sys_file_reference', 9, 'hidden'));
+    }
+
+    public function testSavingParentPreservesCorrectedTextOfRelationOnlyChildren(): void
+    {
+        [$translator] = $this->setUpPageMediaTranslation('title,description', 'parent');
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['fieldsToCopy'] .= ', description';
+        self::assertArrayNotHasKey('autotranslate_languages', $GLOBALS['TCA']['sys_file_reference']['columns']);
+        Records::updateRecord('pages', 2, ['autotranslate_languages' => '1']);
+        Records::updateRecord('sys_file_reference', 8, ['hidden' => 0, 'description' => 'Source caption']);
+        Records::updateRecord('sys_file_reference', 9, ['description' => 'Corrected caption']);
+
+        $save = static function (array $referenceFields): void {
+            $handler = GeneralUtility::makeInstance(DataHandler::class);
+            $handler->start([
+                'pages' => [2 => ['title' => 'Edited source page']],
+                'sys_file_reference' => [8 => $referenceFields],
+            ], []);
+            $handler->process_datamap();
+            self::assertSame([], $handler->errorLog);
+        };
+
+        $save(['hidden' => 1]);
+        self::assertSame('Old title', Records::getRecord('sys_file_reference', 9, 'title'));
+        self::assertSame('Corrected caption', Records::getRecord('sys_file_reference', 9, 'description'));
+        self::assertSame(1, (int)Records::getRecord('sys_file_reference', 9, 'hidden'));
+
+        $save(['title' => 'Welcome', 'description' => 'Source caption']);
+        self::assertSame('Old title', Records::getRecord('sys_file_reference', 9, 'title'));
+        self::assertSame('Corrected caption', Records::getRecord('sys_file_reference', 9, 'description'));
+
+        $save(['title' => 'Changed source title', 'description' => 'Source caption']);
+        self::assertSame('demo', Records::getRecord('sys_file_reference', 9, 'title'));
+        self::assertSame('Corrected caption', Records::getRecord('sys_file_reference', 9, 'description'));
+
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start(['pages' => [2 => ['media' => '8']]], []);
+        $result = $translator->translateWithResult('pages', 2, $handler, '1', Translator::TRANSLATE_MODE_UPDATE_ONLY, ['media']);
+        self::assertSame('', $result->getErrorSummary());
+        self::assertSame('Corrected caption', Records::getRecord('sys_file_reference', 9, 'description'));
+
+        $result = $translator->translateWithResult('pages', 2, null, '1');
+        self::assertSame('', $result->getErrorSummary());
+        self::assertSame('demo', Records::getRecord('sys_file_reference', 9, 'description'));
     }
 
     private function setUpPageMediaTranslation(string $textFields, ?string $mediaState, ?int $previousPageUid = null): array

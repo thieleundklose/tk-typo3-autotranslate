@@ -492,37 +492,58 @@ class Translator implements LoggerAwareInterface
                 }
 
                 foreach ($this->getReferenceUidsForTranslation($table, $recordUid, $referenceTable, $referenceColumn) as $referenceUid) {
-                    if (!$this->shouldProcessReferenceColumn($changedFields, $referenceColumn, $referenceTable, (int)$referenceUid, $parentObject)) {
+                    $referenceUid = (int)$referenceUid;
+                    if (!$this->shouldProcessReferenceColumn($changedFields, $referenceColumn, $referenceTable, $referenceUid, $parentObject)) {
                         continue;
                     }
 
+                    $referenceTranslation = Records::getRecordTranslation($referenceTable, $referenceUid, $targetLanguageUid);
+                    if (!$checkOnly && $referenceTranslation === null) {
+                        $referenceTranslation = $this->findLocalizedInlineReferenceRecord(
+                            $referenceTable,
+                            $referenceUid,
+                            $targetLanguageUid,
+                            $localizedRelation
+                        );
+                    }
+                    $referenceChangedFields = self::$translationRun->changedFields(
+                        $referenceTable,
+                        $referenceUid,
+                        $targetLanguageUid,
+                        $referenceTranslation !== null,
+                        $parentObject !== null && $changedFields !== null ? [] : null
+                    );
+                    $changedColumns = TranslationHelper::filterChangedTranslatableColumns($columnsReference ?? [], $referenceChangedFields);
+                    $pendingColumns = self::$translationRun->pending($referenceTable, $referenceUid, $targetLanguageUid, $changedColumns);
+
                     $translatedReferenceUid = $checkOnly ? null : $this->ensureLocalizedInlineReferenceRecord(
                         $referenceTable,
-                        (int)$referenceUid,
+                        $referenceUid,
                         $targetLanguageUid,
                         $localizedRelation,
                         $translateMode,
                         $table,
                         $recordUid,
                         $synchronizeFileVisibility,
+                        $referenceTranslation,
                         function () use (
                             $referenceTable,
                             $referenceUid,
                             $targetLanguageUid,
-                            $columnsReference,
+                            $pendingColumns,
                             $parentObject,
                             $translateMode,
+                            $referenceChangedFields,
                             $processedReferences
                         ): void {
-                            $referenceUid = (int)$referenceUid;
                             $this->checkProviderBeforeLocalization(
                                 $referenceTable,
                                 $referenceUid,
                                 $targetLanguageUid,
-                                self::$translationRun->referenceColumns($referenceTable, $referenceUid, $targetLanguageUid, $columnsReference ?? []),
+                                $pendingColumns,
                                 $parentObject,
                                 $translateMode,
-                                self::$translationRun->changedFields($referenceTable, $referenceUid, $targetLanguageUid),
+                                $referenceChangedFields,
                                 $processedReferences
                             );
                         }
@@ -533,9 +554,8 @@ class Translator implements LoggerAwareInterface
                     }
 
                     if (!empty($columnsReference)) {
-                        $recordReference = $this->getReferenceRecordForTranslation($referenceTable, (int)$referenceUid);
+                        $recordReference = $this->getReferenceRecordForTranslation($referenceTable, $referenceUid);
                         if (is_array($recordReference) && !self::isExcluded($referenceTable, $recordReference)) {
-                            $pendingColumns = self::$translationRun->referenceColumns($referenceTable, (int)$referenceUid, $targetLanguageUid, $columnsReference);
                             if ($checkOnly) {
                                 $this->prepareRecordTranslation($recordReference, $targetLanguageUid, $pendingColumns, $referenceTable, true);
                                 if ($this->providerValidated) {
@@ -543,9 +563,20 @@ class Translator implements LoggerAwareInterface
                                 }
                             } else {
                                 $translatedColumns = $this->translateRecordProperties($recordReference, $targetLanguageUid, $pendingColumns, $referenceTable, $translatedReferenceUid);
+                                // Preserve unchanged target text even when the field is also configured for copying.
+                                $protectedColumns = array_flip(array_diff($columnsReference, $changedColumns));
+                                if ($referenceChangedFields !== null && array_intersect_key($translatedColumns, $protectedColumns) !== []) {
+                                    $translatedColumns = array_diff_key($translatedColumns, $protectedColumns, ['l10n_state' => true]);
+                                    if ($translatedColumns !== []) {
+                                        $l10nState = $this->buildL10nState($referenceTable, array_keys($translatedColumns), $translatedReferenceUid);
+                                        if ($l10nState !== null) {
+                                            $translatedColumns['l10n_state'] = $l10nState;
+                                        }
+                                    }
+                                }
                                 if (count($translatedColumns)) {
                                     Records::updateRecord($referenceTable, $translatedReferenceUid, $translatedColumns);
-                                    self::$translationRun->complete($referenceTable, (int)$referenceUid, $targetLanguageUid, array_keys($translatedColumns));
+                                    self::$translationRun->complete($referenceTable, $referenceUid, $targetLanguageUid, array_keys($translatedColumns));
                                 }
                             }
                         }
@@ -553,12 +584,12 @@ class Translator implements LoggerAwareInterface
 
                     $this->translateAdditionalReferences(
                         $referenceTable,
-                        (int)$referenceUid,
+                        $referenceUid,
                         $translatedReferenceUid,
                         $targetLanguageUid,
                         $parentObject,
                         $translateMode,
-                        self::$translationRun->changedFields($referenceTable, (int)$referenceUid, $targetLanguageUid),
+                        $referenceChangedFields,
                         $processedReferences
                     );
                     if ($checkOnly && $this->providerValidated) {
@@ -771,18 +802,9 @@ class Translator implements LoggerAwareInterface
         string $parentTable,
         int $parentUid,
         bool $synchronizeFileVisibility,
+        ?array $referenceTranslation,
         callable $beforeLocalization
     ): ?int {
-        $referenceTranslation = Records::getRecordTranslation($referenceTable, $referenceUid, $targetLanguageUid);
-        if (empty($referenceTranslation)) {
-            $referenceTranslation = $this->findLocalizedInlineReferenceRecord(
-                $referenceTable,
-                $referenceUid,
-                $targetLanguageUid,
-                $localizedRelation
-            );
-        }
-
         $isNewLocalization = empty($referenceTranslation);
 
         if ($translateMode === self::TRANSLATE_MODE_UPDATE_ONLY && empty($referenceTranslation)) {
