@@ -26,6 +26,16 @@ You can of course also execute the Symfony command directly via cronjob or via t
 autotranslate:batch:run 5
 ```
 
+### Translation mode
+
+| Mode | Record without a translation | Record with a translation |
+| --- | --- | --- |
+| Create and update translations | Creates the translation | Updates configured fields |
+| Update translation only | Skips the record | Updates configured fields |
+| Create new (missing) translation only | Creates the translation and translates newly localized references | Keeps the record and its existing relationships |
+
+The create-only mode skips the reference traversal for a record whose translation already exists. If the translation provider fails while preparing a new record or its references, the batch job can retry their creation.
+
 ## Translation results and messages
 
 AutoTranslate distinguishes expected no-op results, configuration warnings and actual translation errors. Backend editors receive these results as TYPO3 flash messages. Batch jobs additionally keep their result state in the batch overview.

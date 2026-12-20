@@ -4,6 +4,7 @@
 
 ### Feature
 - Allow configured root-level records, such as system categories, to be translated when saving them in a single-site installation. Thanks to magicsunday ([PR #173](https://github.com/thieleundklose/tk-typo3-autotranslate/pull/173)).
+- Added a batch mode that creates missing translations and preserves existing ones. Thanks to CybotTM ([PR #176](https://github.com/thieleundklose/tk-typo3-autotranslate/pull/176)).
 
 ### Fixes
 - Preserve manually corrected translations on inline child records when their source text is unchanged during a parent record save, including when the child form is collapsed. Thanks to magicsunday ([PR #172](https://github.com/thieleundklose/tk-typo3-autotranslate/pull/172)).
