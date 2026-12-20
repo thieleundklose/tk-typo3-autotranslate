@@ -8,11 +8,19 @@ $EM_CONF[$_EXTKEY] = [
     'author_company' => 'Thiele & Klose GmbH',
     'author_email' => 'typo3@thieleundklose.de',
     'state' => 'stable',
-    'version' => '3.7.0',
+    'version' => (static function (): string {
+        $manifest = json_decode(file_get_contents(__DIR__ . '/composer.json'), true, 512, JSON_THROW_ON_ERROR);
+        $version = $manifest['extra']['typo3/cms']['version'] ?? null;
+        if (!is_string($version) || $version === '') {
+            throw new \RuntimeException('Missing extension version in composer.json.');
+        }
+
+        return $version;
+    })(),
     'constraints' => [
         'depends' => [
             'typo3' => '12.4.0-14.9.99',
-            'php' => '8.1.0-8.5.99',
+            'php' => '8.1.0-8.6.99',
         ],
         'conflicts' => [],
         'suggests' => [

@@ -496,6 +496,21 @@ class TranslationHelper
     }
 
     /**
+     * Use the only configured site's root page for records stored at pid 0.
+     * Page records are already resolved by the caller.
+     */
+    public static function resolveSitePageId(int $pid, string $table): int
+    {
+        if ($pid !== 0 || $table === 'pages') {
+            return $pid;
+        }
+
+        $sites = array_values(GeneralUtility::makeInstance(SiteFinder::class)->getAllSites());
+
+        return count($sites) === 1 ? $sites[0]->getRootPageId() : 0;
+    }
+
+    /**
      * Receive state to use glossary
      *
      * @param int

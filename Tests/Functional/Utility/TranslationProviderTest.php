@@ -7,10 +7,13 @@ namespace ThieleUndKlose\Autotranslate\Tests\Functional\Utility;
 use DeepL\TextResult;
 use Symfony\Component\DependencyInjection\Container;
 use ThieleUndKlose\Autotranslate\Controller\BatchTranslationBaseController;
+use ThieleUndKlose\Autotranslate\Domain\Model\BatchItem;
+use ThieleUndKlose\Autotranslate\Service\BatchTranslationService;
 use ThieleUndKlose\Autotranslate\Service\FileMetadataTranslationService;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
 use ThieleUndKlose\Autotranslate\Translation\TranslatedText;
 use ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface;
+use ThieleUndKlose\Autotranslate\UserFunction\FormEngine\AutotranslateLanguagesItems;
 use ThieleUndKlose\Autotranslate\Utility\DeeplApiHelper;
 use ThieleUndKlose\Autotranslate\Utility\Records;
 use ThieleUndKlose\Autotranslate\Utility\Translator;
@@ -21,6 +24,8 @@ use TYPO3\CMS\Core\Configuration\SiteConfiguration;
 use TYPO3\CMS\Core\Configuration\SiteWriter;
 use TYPO3\CMS\Core\Context\Context;
 use TYPO3\CMS\Core\Context\LanguageAspect;
+use TYPO3\CMS\Core\Core\Environment;
+use TYPO3\CMS\Core\DataHandling\DataHandler;
 use TYPO3\CMS\Core\DataHandling\ReferenceIndexUpdater;
 use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Localization\LanguageServiceFactory;
@@ -33,6 +38,7 @@ final class TranslationProviderTest extends FunctionalTestCase
     protected array $coreExtensionsToLoad = ['backend', 'frontend'];
     protected array $testExtensionsToLoad = ['thieleundklose/autotranslate'];
     protected array $configurationToUseInTestInstance = [
+        'EXTENSIONS' => ['autotranslate' => ['additionalTables' => 'sys_category']],
         'SYS' => ['caching' => ['cacheConfigurations' => [
             'rootline' => ['backend' => TransientMemoryBackend::class],
         ]]],
@@ -50,16 +56,102 @@ final class TranslationProviderTest extends FunctionalTestCase
         $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['caching'] = '1';
     }
 
+    public function testSavingRootCategoryUsesTheOnlySite(): void
+    {
+        $this->setUpRootCategoryForTranslation();
+
+        self::assertSame([['German', 1]], $this->getCategoryLanguageItems(0));
+        self::assertSame([], $this->getCategoryLanguageItems(-999));
+
+        $translation = $this->saveRootCategoryAndFindTranslation();
+        self::assertIsArray($translation);
+        self::assertSame(0, (int)$translation['pid']);
+        self::assertSame('Hallo', $translation['title']);
+    }
+
+    public function testSavingRootCategorySkipsTranslationWithSeveralSites(): void
+    {
+        $this->setUpRootCategoryForTranslation();
+        $this->getConnectionPool()->getConnectionForTable('pages')->insert('pages', [
+            'uid' => 3,
+            'pid' => 0,
+            'title' => 'Second root',
+        ]);
+        $siteWriter = class_exists(SiteWriter::class) ? SiteWriter::class : SiteConfiguration::class;
+        GeneralUtility::makeInstance($siteWriter)->write('second-site', [
+            'rootPageId' => 3,
+            'base' => 'https://other.example.test/',
+            'languages' => [['title' => 'English', 'enabled' => true, 'languageId' => 0, 'base' => '/', 'locale' => 'en_US.UTF-8']],
+        ]);
+
+        self::assertSame([], $this->getCategoryLanguageItems(0));
+        self::assertNull($this->saveRootCategoryAndFindTranslation());
+    }
+
+    private function setUpRootCategoryForTranslation(): void
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable('sys_category');
+        $table = $connection->createSchemaManager()->introspectTable('sys_category');
+        $columns = [
+            'autotranslate_languages' => 'VARCHAR(255) DEFAULT NULL',
+            'autotranslate_exclude' => 'SMALLINT DEFAULT 0 NOT NULL',
+            'autotranslate_last' => 'INT DEFAULT 0 NOT NULL',
+        ];
+        // Fill in translation fields that this TYPO3 version does not generate from TCA.
+        foreach ($columns as $column => $definition) {
+            if (!$table->hasColumn($column)) {
+                $connection->executeStatement('ALTER TABLE sys_category ADD ' . $column . ' ' . $definition);
+            }
+        }
+
+        $this->setUpContentForTranslation([
+            'autotranslateSysCategoryEnabled' => true,
+            'autotranslateSysCategoryTextfields' => 'title',
+        ]);
+    }
+
+    private function getCategoryLanguageItems(int $pid): array
+    {
+        $configuration = [
+            'table' => 'sys_category',
+            'row' => ['pid' => $pid, 'sys_language_uid' => 0],
+            'items' => [],
+        ];
+        $parent = null;
+        GeneralUtility::makeInstance(AutotranslateLanguagesItems::class)->itemsProcFunc($configuration, $parent);
+
+        return $configuration['items'];
+    }
+
+    private function saveRootCategoryAndFindTranslation(): ?array
+    {
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start(['sys_category' => ['NEWcategory' => [
+            'pid' => 0,
+            'title' => 'Welcome',
+            'sys_language_uid' => 0,
+            'autotranslate_languages' => '1',
+        ]]], []);
+        $handler->process_datamap();
+
+        self::assertSame([], $handler->errorLog);
+        self::assertArrayHasKey('NEWcategory', $handler->substNEWwithIDs);
+
+        return Records::getRecordTranslation('sys_category', (int)$handler->substNEWwithIDs['NEWcategory'], 1);
+    }
+
     public function testConfiguredProviderPopulatesSiteLanguagesWithoutADeepLKey(): void
     {
         $columns = (new SiteTcaConfiguration())->getTca()['site_language']['columns'];
-        $getValues = static fn (array $items): array => array_map(
-            static fn (array $item): string => $item['value'] ?? $item[1] ?? '',
-            $items
-        );
+        $sourceConfig = $columns['deeplSourceLang']['config'];
+        $targetConfig = $columns['deeplTargetLang']['config'];
 
-        self::assertContains('EN', $getValues($columns['deeplSourceLang']['config']['items']));
-        self::assertContains('DE', $getValues($columns['deeplTargetLang']['config']['items']));
+        self::assertSame(['Please Choose', 'English'], array_column($sourceConfig['items'], 'label'));
+        self::assertSame(['', 'EN'], array_column($sourceConfig['items'], 'value'));
+        self::assertSame(['Please Choose', 'German'], array_column($targetConfig['items'], 'label'));
+        self::assertSame(['', 'DE'], array_column($targetConfig['items'], 'value'));
+        self::assertFalse($sourceConfig['readOnly']);
+        self::assertFalse($targetConfig['readOnly']);
     }
 
     public function testDeepLKeyHintsOnlyShowTheConfiguredSource(): void
@@ -119,6 +211,105 @@ final class TranslationProviderTest extends FunctionalTestCase
         $translated = Records::getRecordTranslation('tt_content', 3, 1);
         self::assertSame('Hallo', $translated['header']);
         self::assertSame('<p><a href="https://example.test/">Willkommen</a></p>', $translated['bodytext']);
+    }
+
+    public function testCreateOnlyBatchKeepsACorrectedTranslationAndCreatesAMissingOne(): void
+    {
+        $this->setUpContentForTranslation();
+        $connection = $this->getConnectionPool()->getConnectionForTable('tt_content');
+        $connection->insert('tt_content', [
+            'uid' => 4, 'pid' => 2, 'CType' => 'text', 'header' => 'Editor correction',
+            'sys_language_uid' => 1, 'l18n_parent' => 3,
+        ]);
+        $connection->insert('tt_content', ['uid' => 5, 'pid' => 2, 'CType' => 'text', 'header' => 'Welcome']);
+        $item = new BatchItem();
+        $item->setPid(2);
+        $item->setSysLanguageUid(1);
+        $item->setMode(Translator::TRANSLATE_MODE_CREATE_ONLY);
+        $service = GeneralUtility::makeInstance(BatchTranslationService::class);
+
+        self::assertTrue($service->translate($item), (string)$item->getError());
+        self::assertSame('Editor correction', Records::getRecord('tt_content', 4, 'header'));
+        self::assertSame('Hallo', Records::getRecordTranslation('tt_content', 5, 1, 'header'));
+
+        self::assertTrue($service->translate($item), (string)$item->getError());
+        self::assertStringContainsString('create-only', (string)$service->getLastNotice());
+    }
+
+    public function testCreateOnlyTranslatesTheFileReferenceCopiedWithTheParent(): void
+    {
+        $this->setUpContentWithFileReference('Welcome');
+        $translator = GeneralUtility::makeInstance(Translator::class, 2);
+
+        $result = $translator->translateWithResult('tt_content', 3, null, '1', Translator::TRANSLATE_MODE_CREATE_ONLY);
+
+        self::assertSame('', $result->getErrorSummary());
+        $parent = Records::getRecordTranslation('tt_content', 3, 1);
+        $reference = Records::getRecordTranslation('sys_file_reference', 8, 1);
+        self::assertIsArray($reference);
+        self::assertSame('Hallo', $reference['title']);
+        self::assertSame((int)$parent['uid'], (int)$reference['uid_foreign']);
+    }
+
+    public function testCreateOnlyKeepsAFileReferenceThatWasAlreadyTranslated(): void
+    {
+        [$translator] = $this->setUpPageMediaTranslation('title', 'parent');
+        $reference = Records::getRecord('sys_file_reference', 9);
+
+        $result = $translator->translateWithResult('pages', 2, null, '1', Translator::TRANSLATE_MODE_CREATE_ONLY);
+
+        self::assertSame('', $result->getErrorSummary());
+        self::assertStringContainsString('create-only', $result->getSkippedReasonSummary());
+        self::assertSame($reference, Records::getRecord('sys_file_reference', 9));
+    }
+
+    public function testCreateOnlyCanRetryAfterTheProviderFailsOnAFileReference(): void
+    {
+        $title = 'A caption whose first translation fails';
+        $this->setUpContentWithFileReference($title);
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['caching'] = '0';
+        $provider = GeneralUtility::getContainer()->get(DemoTranslationProvider::class);
+        $provider->failOnceFor = $title;
+        $translator = GeneralUtility::makeInstance(Translator::class, 2);
+
+        $failed = $translator->translateWithResult('tt_content', 3, null, '1', Translator::TRANSLATE_MODE_CREATE_ONLY);
+        self::assertStringContainsString('Temporary provider failure', $failed->getErrorSummary());
+        self::assertNull(Records::getRecordTranslation('tt_content', 3, 1));
+        self::assertNull(Records::getRecordTranslation('sys_file_reference', 8, 1));
+
+        $retry = GeneralUtility::makeInstance(Translator::class, 2)
+            ->translateWithResult('tt_content', 3, null, '1', Translator::TRANSLATE_MODE_CREATE_ONLY);
+        self::assertSame('', $retry->getErrorSummary());
+        self::assertSame('Hallo', Records::getRecordTranslation('tt_content', 3, 1, 'header'));
+        self::assertSame('demo', Records::getRecordTranslation('sys_file_reference', 8, 1, 'title'));
+    }
+
+    private function setUpContentWithFileReference(string $title): void
+    {
+        $this->setUpContentForTranslation([
+            'autotranslateTtContentFileReferences' => 'image',
+            'autotranslateSysFileReferenceTextfields' => 'title',
+        ]);
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['additionalReferenceTables'] = 'sys_file_reference';
+        Records::updateRecord('tt_content', 3, ['image' => 1]);
+
+        $folder = Environment::getPublicPath() . '/fileadmin/';
+        GeneralUtility::mkdir_deep($folder);
+        file_put_contents($folder . 'test.gif', base64_decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'));
+        $this->getConnectionPool()->getConnectionForTable('sys_file_storage')->insert('sys_file_storage', [
+            'uid' => 1, 'name' => 'Test storage', 'driver' => 'Local', 'is_online' => 1, 'is_browsable' => 1,
+            'configuration' => '<T3FlexForms><data><sheet index="sDEF"><language index="lDEF">'
+                . '<field index="basePath"><value index="vDEF">fileadmin/</value></field>'
+                . '<field index="pathType"><value index="vDEF">relative</value></field>'
+                . '</language></sheet></data></T3FlexForms>',
+        ]);
+        $this->getConnectionPool()->getConnectionForTable('sys_file')->insert('sys_file', [
+            'uid' => 42, 'storage' => 1, 'identifier' => '/test.gif', 'name' => 'test.gif', 'type' => 2,
+        ]);
+        $this->getConnectionPool()->getConnectionForTable('sys_file_reference')->insert('sys_file_reference', [
+            'uid' => 8, 'pid' => 2, 'tablenames' => 'tt_content', 'fieldname' => 'image',
+            'uid_local' => 42, 'uid_foreign' => 3, 'title' => $title,
+        ]);
     }
 
     public function testFileReferenceTranslationPreservesMetadataInheritance(): void
@@ -246,6 +437,49 @@ final class TranslationProviderTest extends FunctionalTestCase
         self::assertSame('', $result->getErrorSummary());
         self::assertSame('Hallo', Records::getRecord('sys_file_reference', 9, 'title'));
         self::assertSame(0, (int)Records::getRecord('sys_file_reference', 9, 'hidden'));
+    }
+
+    public function testSavingParentPreservesCorrectedTextOfRelationOnlyChildren(): void
+    {
+        [$translator] = $this->setUpPageMediaTranslation('title,description', 'parent');
+        $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['fieldsToCopy'] .= ', description';
+        self::assertArrayNotHasKey('autotranslate_languages', $GLOBALS['TCA']['sys_file_reference']['columns']);
+        Records::updateRecord('pages', 2, ['autotranslate_languages' => '1']);
+        Records::updateRecord('sys_file_reference', 8, ['hidden' => 0, 'description' => 'Source caption']);
+        Records::updateRecord('sys_file_reference', 9, ['description' => 'Corrected caption']);
+
+        $save = static function (array $referenceFields): void {
+            $handler = GeneralUtility::makeInstance(DataHandler::class);
+            $handler->start([
+                'pages' => [2 => ['title' => 'Edited source page']],
+                'sys_file_reference' => [8 => $referenceFields],
+            ], []);
+            $handler->process_datamap();
+            self::assertSame([], $handler->errorLog);
+        };
+
+        $save(['hidden' => 1]);
+        self::assertSame('Old title', Records::getRecord('sys_file_reference', 9, 'title'));
+        self::assertSame('Corrected caption', Records::getRecord('sys_file_reference', 9, 'description'));
+        self::assertSame(1, (int)Records::getRecord('sys_file_reference', 9, 'hidden'));
+
+        $save(['title' => 'Welcome', 'description' => 'Source caption']);
+        self::assertSame('Old title', Records::getRecord('sys_file_reference', 9, 'title'));
+        self::assertSame('Corrected caption', Records::getRecord('sys_file_reference', 9, 'description'));
+
+        $save(['title' => 'Changed source title', 'description' => 'Source caption']);
+        self::assertSame('demo', Records::getRecord('sys_file_reference', 9, 'title'));
+        self::assertSame('Corrected caption', Records::getRecord('sys_file_reference', 9, 'description'));
+
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start(['pages' => [2 => ['media' => '8']]], []);
+        $result = $translator->translateWithResult('pages', 2, $handler, '1', Translator::TRANSLATE_MODE_UPDATE_ONLY, ['media']);
+        self::assertSame('', $result->getErrorSummary());
+        self::assertSame('Corrected caption', Records::getRecord('sys_file_reference', 9, 'description'));
+
+        $result = $translator->translateWithResult('pages', 2, null, '1');
+        self::assertSame('', $result->getErrorSummary());
+        self::assertSame('demo', Records::getRecord('sys_file_reference', 9, 'description'));
     }
 
     private function setUpPageMediaTranslation(string $textFields, ?string $mediaState, ?int $previousPageUid = null): array
@@ -471,6 +705,7 @@ final class TranslationProviderTest extends FunctionalTestCase
 final class DemoTranslationProvider implements TranslationProviderInterface
 {
     public int $translationCalls = 0;
+    public ?string $failOnceFor = null;
     private string $profile;
 
     public function __construct(string $profile = 'demo')
@@ -481,6 +716,10 @@ final class DemoTranslationProvider implements TranslationProviderInterface
     public function translate(array $texts, ?string $sourceLanguage, string $targetLanguage, bool $html = false): array
     {
         ++$this->translationCalls;
+        if ($this->failOnceFor !== null && in_array($this->failOnceFor, $texts, true)) {
+            $this->failOnceFor = null;
+            throw new \RuntimeException('Temporary provider failure.');
+        }
         if ($html) {
             return array_map(
                 static fn (string $text): TranslatedText => new TranslatedText(str_replace('>Welcome<', '>Willkommen<', $text)),
