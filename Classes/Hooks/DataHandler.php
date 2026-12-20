@@ -175,14 +175,17 @@ class DataHandler implements SingletonInterface
         }
 
         $pid = $parentObject->getPID($table, $recordUid);
+        if ($pid === false) {
+            return;
+        }
         $pageId = ($pid === 0 && $table === 'pages') ? $recordUid : $pid;
+        $pageId = TranslationHelper::resolveSitePageId((int)$pageId, $table);
 
-        // Skip auto translation if page id is not set, because no site configuration could be exist on root page 0.
-        if (empty($pageId)) {
+        if ($pageId === 0) {
             return;
         }
 
-        $siteConfiguration = TranslationHelper::siteConfigurationValue((int)$pageId);
+        $siteConfiguration = TranslationHelper::siteConfigurationValue($pageId);
         if (!is_array($siteConfiguration)) {
             return;
         }
@@ -193,7 +196,7 @@ class DataHandler implements SingletonInterface
         }
 
         $this->translationQueue[$table][(int)$recordUid] = [
-            'pageId' => (int)$pageId,
+            'pageId' => $pageId,
             'changedFields' => TranslationHelper::extractChangedFieldsFromDatamap(
                 (string)$status,
                 $fields,

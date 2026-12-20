@@ -11,6 +11,7 @@ use ThieleUndKlose\Autotranslate\Service\FileMetadataTranslationService;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
 use ThieleUndKlose\Autotranslate\Translation\TranslatedText;
 use ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface;
+use ThieleUndKlose\Autotranslate\UserFunction\FormEngine\AutotranslateLanguagesItems;
 use ThieleUndKlose\Autotranslate\Utility\DeeplApiHelper;
 use ThieleUndKlose\Autotranslate\Utility\Records;
 use ThieleUndKlose\Autotranslate\Utility\Translator;
@@ -34,6 +35,7 @@ final class TranslationProviderTest extends FunctionalTestCase
     protected array $coreExtensionsToLoad = ['backend', 'frontend'];
     protected array $testExtensionsToLoad = ['thieleundklose/autotranslate'];
     protected array $configurationToUseInTestInstance = [
+        'EXTENSIONS' => ['autotranslate' => ['additionalTables' => 'sys_category']],
         'SYS' => ['caching' => ['cacheConfigurations' => [
             'rootline' => ['backend' => TransientMemoryBackend::class],
         ]]],
@@ -49,6 +51,90 @@ final class TranslationProviderTest extends FunctionalTestCase
         $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['translationProviderClass'] = DemoTranslationProvider::class;
         $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['apiKey'] = '';
         $GLOBALS['TYPO3_CONF_VARS']['EXTENSIONS']['autotranslate']['caching'] = '1';
+    }
+
+    public function testSavingRootCategoryUsesTheOnlySite(): void
+    {
+        $this->setUpRootCategoryForTranslation();
+
+        self::assertSame([['German', 1]], $this->getCategoryLanguageItems(0));
+        self::assertSame([], $this->getCategoryLanguageItems(-999));
+
+        $translation = $this->saveRootCategoryAndFindTranslation();
+        self::assertIsArray($translation);
+        self::assertSame(0, (int)$translation['pid']);
+        self::assertSame('Hallo', $translation['title']);
+    }
+
+    public function testSavingRootCategorySkipsTranslationWithSeveralSites(): void
+    {
+        $this->setUpRootCategoryForTranslation();
+        $this->getConnectionPool()->getConnectionForTable('pages')->insert('pages', [
+            'uid' => 3,
+            'pid' => 0,
+            'title' => 'Second root',
+        ]);
+        $siteWriter = class_exists(SiteWriter::class) ? SiteWriter::class : SiteConfiguration::class;
+        GeneralUtility::makeInstance($siteWriter)->write('second-site', [
+            'rootPageId' => 3,
+            'base' => 'https://other.example.test/',
+            'languages' => [['title' => 'English', 'enabled' => true, 'languageId' => 0, 'base' => '/', 'locale' => 'en_US.UTF-8']],
+        ]);
+
+        self::assertSame([], $this->getCategoryLanguageItems(0));
+        self::assertNull($this->saveRootCategoryAndFindTranslation());
+    }
+
+    private function setUpRootCategoryForTranslation(): void
+    {
+        $connection = $this->getConnectionPool()->getConnectionForTable('sys_category');
+        $table = $connection->createSchemaManager()->listTableDetails('sys_category');
+        $columns = [
+            'autotranslate_languages' => 'VARCHAR(255) DEFAULT NULL',
+            'autotranslate_exclude' => 'SMALLINT DEFAULT 0 NOT NULL',
+            'autotranslate_last' => 'INT DEFAULT 0 NOT NULL',
+        ];
+        // Fill in translation fields that this TYPO3 version does not generate from TCA.
+        foreach ($columns as $column => $definition) {
+            if (!$table->hasColumn($column)) {
+                $connection->executeStatement('ALTER TABLE sys_category ADD ' . $column . ' ' . $definition);
+            }
+        }
+
+        $this->setUpContentForTranslation([
+            'autotranslateSysCategoryEnabled' => true,
+            'autotranslateSysCategoryTextfields' => 'title',
+        ]);
+    }
+
+    private function getCategoryLanguageItems(int $pid): array
+    {
+        $configuration = [
+            'table' => 'sys_category',
+            'row' => ['pid' => $pid, 'sys_language_uid' => 0],
+            'items' => [],
+        ];
+        $parent = null;
+        GeneralUtility::makeInstance(AutotranslateLanguagesItems::class)->itemsProcFunc($configuration, $parent);
+
+        return $configuration['items'];
+    }
+
+    private function saveRootCategoryAndFindTranslation(): ?array
+    {
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start(['sys_category' => ['NEWcategory' => [
+            'pid' => 0,
+            'title' => 'Welcome',
+            'sys_language_uid' => 0,
+            'autotranslate_languages' => '1',
+        ]]], []);
+        $handler->process_datamap();
+
+        self::assertSame([], $handler->errorLog);
+        self::assertArrayHasKey('NEWcategory', $handler->substNEWwithIDs);
+
+        return Records::getRecordTranslation('sys_category', (int)$handler->substNEWwithIDs['NEWcategory'], 1);
     }
 
     public function testConfiguredProviderPopulatesSiteLanguagesWithoutADeepLKey(): void

@@ -45,11 +45,18 @@ class AutotranslateLanguagesItems {
             return;
         }
 
+        if (!isset($row['pid'])) {
+            return;
+        }
         $sitePid = (int)$row['pid'];
 
         // Handle cases where pid < 0 (insert after record)
         if ($sitePid < 0) {
-            $sitePid = (int)Records::getRecord($table, abs($sitePid), 'pid');
+            $pid = Records::getRecord($table, abs($sitePid), 'pid');
+            if ($pid === null) {
+                return;
+            }
+            $sitePid = (int)$pid;
         }
 
         // Handle cases where pid == 0 and table is 'pages' (editing pages)
@@ -57,7 +64,7 @@ class AutotranslateLanguagesItems {
             $sitePid = (int)$row['uid'];
         }
 
-        // Exit early if sitePid is still 0 (creating pages on root level)
+        $sitePid = TranslationHelper::resolveSitePageId($sitePid, $table);
         if ($sitePid === 0) {
             return;
         }
