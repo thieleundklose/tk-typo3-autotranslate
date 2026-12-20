@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixes
+- Registered the AutoTranslate JavaScript module with the TYPO3 backend context menu so it can load the translation dialog callback on TYPO3 13.
+
 ## [3.7.0] - 2026-12-15
 
 ### Feature

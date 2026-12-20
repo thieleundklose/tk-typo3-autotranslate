@@ -5,6 +5,7 @@ return [
         'backend',
         'core',
     ],
+    'tags' => ['backend.contextmenu'],
     'imports' => [
         '@thieleundklose/autotranslate/' => 'EXT:autotranslate/Resources/Public/JavaScript/',
     ],
