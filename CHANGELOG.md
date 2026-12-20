@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Feature
+- Allow configured root-level records, such as system categories, to be translated when saving them in a single-site installation. Thanks to magicsunday ([PR #173](https://github.com/thieleundklose/tk-typo3-autotranslate/pull/173)).
+
 ### Fixes
 - Registered the AutoTranslate JavaScript module with the TYPO3 backend context menu so it can load the translation dialog callback on TYPO3 13.
 - Removed Site TCA deprecation warnings by using named keys for language options and toggles. Existing language codes and defaults are preserved.
