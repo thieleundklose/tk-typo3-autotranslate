@@ -1,7 +1,7 @@
 {
     "name": "thieleundklose/autotranslate",
     "type": "typo3-cms-extension",
-    "description": "This extension provides automatic translation of pages and content elements via DeepL API.",
+    "description": "Autotranslate content with DeepL - This extension provides automatic translation of pages and content elements via DeepL API.",
     "authors": [
         {
             "name": "Mike Zimmer",
@@ -19,10 +19,22 @@
     "require-dev": {
         "typo3/testing-framework": "^6.8 || ^7.0 || ^8.2 || ^9.0"
     },
+    "suggest": {
+        "georgringer/news": "Enables automatic translation of news records.",
+        "web-vision/deepltranslate-glossary": "Enables the use of DeepL glossaries configured in TYPO3."
+    },
     "autoload": {
         "psr-4": {
             "ThieleUndKlose\\Autotranslate\\": "Classes"
-        }
+        },
+        "classmap": [
+            "Resources/Vendor/Deeplcom/DeeplPhp/src/",
+            "Resources/Vendor/php-http/discovery/src/",
+            "Resources/Vendor/php-http/multipart-stream-builder/src/"
+        ],
+        "exclude-from-classmap": [
+            "/Resources/Vendor/"
+        ]
     },
     "autoload-dev": {
         "psr-4": {
@@ -63,7 +75,15 @@
         "typo3/cms": {
             "cms-package-dir": "{$vendor-dir}/typo3/cms",
             "web-dir": ".Build/public",
-            "extension-key": "autotranslate"
+            "extension-key": "autotranslate",
+            "version": "3.7.0",
+            "Package": {
+                "providesPackages": {
+                    "deeplcom/deepl-php": "",
+                    "php-http/discovery": "",
+                    "php-http/multipart-stream-builder": ""
+                }
+            }
         }
     }
 }

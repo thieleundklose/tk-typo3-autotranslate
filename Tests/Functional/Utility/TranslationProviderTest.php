@@ -53,13 +53,15 @@ final class TranslationProviderTest extends FunctionalTestCase
     public function testConfiguredProviderPopulatesSiteLanguagesWithoutADeepLKey(): void
     {
         $columns = (new SiteTcaConfiguration())->getTca()['site_language']['columns'];
-        $getValues = static fn (array $items): array => array_map(
-            static fn (array $item): string => $item['value'] ?? $item[1] ?? '',
-            $items
-        );
+        $sourceConfig = $columns['deeplSourceLang']['config'];
+        $targetConfig = $columns['deeplTargetLang']['config'];
 
-        self::assertContains('EN', $getValues($columns['deeplSourceLang']['config']['items']));
-        self::assertContains('DE', $getValues($columns['deeplTargetLang']['config']['items']));
+        self::assertSame(['Please Choose', 'English'], array_column($sourceConfig['items'], 'label'));
+        self::assertSame(['', 'EN'], array_column($sourceConfig['items'], 'value'));
+        self::assertSame(['Please Choose', 'German'], array_column($targetConfig['items'], 'label'));
+        self::assertSame(['', 'DE'], array_column($targetConfig['items'], 'value'));
+        self::assertFalse($sourceConfig['readOnly']);
+        self::assertFalse($targetConfig['readOnly']);
     }
 
     public function testDeepLKeyHintsOnlyShowTheConfiguredSource(): void

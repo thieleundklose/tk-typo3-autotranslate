@@ -34,7 +34,8 @@ selected only on the child are also covered. Reference-only children cannot tran
 on their own save; a later parent run can pick up their changed content.
 
 `make app-autotranslate-v3-test` in the development repository runs PHP lint and the
-unit and functional tests for all 12 configured TYPO3/PHP combinations. It does not
-provision Powermail databases; run this integration test separately. The unit suite
-covers run isolation, parent ordering/cycles, language-specific snapshots, field
-coordination, and table-role exclusion semantics on every matrix combination.
+unit and functional tests for all 14 configured TYPO3/PHP combinations, including
+PHP 8.6 on TYPO3 13.4 and 14.3. Run this integration test separately with your
+Powermail database. The unit suite covers run isolation, parent ordering/cycles,
+language-specific snapshots, field coordination, and table-role exclusion
+semantics on every matrix combination.

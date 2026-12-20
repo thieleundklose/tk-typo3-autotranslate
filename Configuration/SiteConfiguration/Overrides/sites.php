@@ -63,12 +63,7 @@ $GLOBALS['SiteConfiguration']['site']['columns']['autotranslateUseDeeplGlossary'
         'renderType' => 'checkboxToggle',
         'default' => 0,
         'readOnly' => !ExtensionManagementUtility::isLoaded('deepltranslate_glossary'),
-        'items' => [
-            [
-                0 => '',
-                1 => ''
-            ]
-        ]
+        'items' => [['label' => '']],
     ],
 ];
 $palettes['deeplGlossary'] = ['showitem' => 'autotranslateUseDeeplGlossary'];
@@ -93,12 +88,7 @@ foreach ($tablesToTranslate as $table) {
             'type' => 'check',
             'renderType' => 'checkboxToggle',
             'default' => 0,
-            'items' => [
-                [
-                    0 => '',
-                    1 => ''
-                ]
-            ]
+            'items' => [['label' => '']],
         ],
     ];
     $additionalFields[] = $fieldname;
@@ -123,7 +113,7 @@ foreach ($tablesToTranslate as $table) {
                 'type' => 'check',
                 'renderType' => 'checkboxToggle',
                 'default' => 0,
-                'items' => [[0 => '', 1 => '']],
+                'items' => [['label' => '']],
             ],
         ];
         $additionalFields[] = 'autotranslatePagesUpdateSlug';
@@ -222,19 +212,25 @@ $GLOBALS['SiteConfiguration']['site']['palettes'] = array_merge($GLOBALS['SiteCo
 $showItem = ',--palette--;;' . implode(',--palette--;;', array_keys($palettes));
 $GLOBALS['SiteConfiguration']['site']['types']['0']['showitem'] .= ', --div--;Autotranslate' . $showItem;
 
-// Settings for the source language
-$deeplSourceLangItems = [];
+// Convert the provider's language pairs to Site TCA items.
+$getLanguageItems = static function (string $type) use ($apiKey, $providerStatus, $usesCustomProvider): array {
+    if (!$providerStatus['isValid']) {
+        return [[
+            'label' => $usesCustomProvider ? 'Check the translation provider settings' : 'Please define valid DeepL api key first',
+            'value' => '',
+        ]];
+    }
 
-if (!$providerStatus['isValid']) {
-    $deeplSourceLangItems[] = [$usesCustomProvider ? 'Check the translation provider settings' : 'Please define valid DeepL api key first', ''];
-} else {
-    $deeplSourceLangItems[] = ['Please Choose'];
-    $deeplSourceLangItems = array_merge(
-        $deeplSourceLangItems,
-        TranslationProviderFactory::getCachedLanguages($apiKey, 'source')
+    return array_merge(
+        [['label' => 'Please Choose', 'value' => '']],
+        array_map(
+            static fn (array $language): array => ['label' => $language[0], 'value' => $language[1]],
+            TranslationProviderFactory::getCachedLanguages($apiKey, $type)
+        )
     );
-}
+};
 
+$deeplSourceLangItems = $getLanguageItems('source');
 $GLOBALS['SiteConfiguration']['site_language']['columns']['deeplSourceLang'] = [
     'label' => 'Source language (ISO code)',
     'displayCond' => 'FIELD:languageId:=:0',
@@ -250,18 +246,7 @@ $GLOBALS['SiteConfiguration']['site_language']['columns']['deeplSourceLang'] = [
     ],
 ];
 
-// Settings for the target language
-$deeplTargetLangItems = [];
-if (!$providerStatus['isValid']) {
-    $deeplTargetLangItems[] = [$usesCustomProvider ? 'Check the translation provider settings' : 'Please define valid DeepL api key first', ''];
-} else {
-    $deeplTargetLangItems[] = ['Please Choose'];
-    $deeplTargetLangItems = array_merge(
-        $deeplTargetLangItems,
-        TranslationProviderFactory::getCachedLanguages($apiKey, 'target')
-    );
-}
-
+$deeplTargetLangItems = $getLanguageItems('target');
 $GLOBALS['SiteConfiguration']['site_language']['columns']['deeplTargetLang'] = [
     'label' => 'Target language (ISO code)',
     'displayCond' => 'FIELD:languageId:>:0',
