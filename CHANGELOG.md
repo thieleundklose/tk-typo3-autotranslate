@@ -6,6 +6,7 @@
 - Registered the AutoTranslate JavaScript module with the TYPO3 backend context menu so it can load the translation dialog callback on TYPO3 13.
 - Removed Site TCA deprecation warnings by using named keys for language options and toggles. Existing language codes and defaults are preserved.
 - Resolved the `ext_emconf.php` deprecation on TYPO3 14 by declaring the version and bundled packages in `composer.json`. The release version is maintained only in `composer.json`. Classic installations on TYPO3 12 and 13 continue to use `ext_emconf.php`, which reads the version from the manifest in a checkout. The TER build writes the same version into a standalone `ext_emconf.php` in the archive.
+- Preserve manually corrected translations on inline child records when their source text is unchanged during a parent record save, including when the child form is collapsed. Thanks to magicsunday ([PR #172](https://github.com/thieleundklose/tk-typo3-autotranslate/pull/172)).
 
 ### Compatibility
 - Added PHP 8.6 tests for TYPO3 13.4 and 14.3 in the development repository. The full test matrix passed on TYPO3 12.4, 13.4, and 14.3.

@@ -53,13 +53,14 @@ final class TranslationRunTest extends TestCase
         $run->rememberExisting('page', 1, 1, true);
         $run->rememberExisting('page', 1, 2, false);
         $run->rememberChanges('page', 1, ['title']);
-        self::assertSame(['title'], $run->referenceColumns('page', 1, 1, ['title', 'description']));
-        self::assertSame(['title', 'description'], $run->referenceColumns('page', 1, 2, ['title', 'description']));
-        $run->complete('page', 1, 1, ['title']);
-        self::assertSame([], $run->referenceColumns('page', 1, 1, ['title', 'description']));
+        self::assertSame(['title'], $run->changedFields('page', 1, 1));
+        self::assertNull($run->changedFields('page', 1, 2, true, []));
         $run->rememberChanges('page', 1, []);
         self::assertSame([], $run->changedFields('page', 1, 1));
-        self::assertNull($run->changedFields('page', 1, 2));
+        self::assertSame([], $run->changedFields('page', 2, 1, true, []));
+        self::assertNull($run->changedFields('page', 2, 1, true));
+        $run->rememberChanges('page', 2, null);
+        self::assertNull($run->changedFields('page', 2, 1, true, []));
     }
 
     public function testScopeIsRestoredAfterNestedRunThrows(): void

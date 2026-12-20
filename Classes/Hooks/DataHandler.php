@@ -49,6 +49,11 @@ class DataHandler implements SingletonInterface
     private array $fileMetadataTranslationQueue = [];
 
     /**
+     * @var array<int, array<string, array<int, string[]|null>>>
+     */
+    private array $referenceChanges = [];
+
+    /**
      * Original records captured before DataHandler writes submitted values.
      *
      * @var array<string, array<string, array>>
@@ -163,6 +168,16 @@ class DataHandler implements SingletonInterface
             return;
         }
 
+        if (
+            (int)($fields[$languageField] ?? $languageUid) === 0
+            && (int)$recordUid > 0
+            && in_array($table, TranslationHelper::additionalReferenceTables(), true)
+        ) {
+            // DataHandler has already removed unchanged values before writing the record.
+            $this->referenceChanges[spl_object_id($parentObject)][$table][(int)$recordUid] =
+                TranslationHelper::extractChangedFieldsFromDatamap((string)$status, $fields);
+        }
+
         if (!isset($GLOBALS['TCA'][$table]['columns']['autotranslate_languages'])) {
             return;
         }
@@ -222,6 +237,10 @@ class DataHandler implements SingletonInterface
             return;
         }
 
+        $handlerId = spl_object_id($parentObject);
+        $referenceChanges = $this->referenceChanges[$handlerId] ?? [];
+        unset($this->referenceChanges[$handlerId]);
+
         if ($this->fileMetadataTranslationQueue === [] && $this->translationQueue === []) {
             return;
         }
@@ -276,6 +295,17 @@ class DataHandler implements SingletonInterface
         foreach ($items as [$table, $uid]) {
             foreach ($targetLanguages as $language) {
                 $run->rememberExisting($table, $uid, $language, (bool)Records::getRecordTranslation($table, $uid, $language));
+            }
+        }
+        foreach ($referenceChanges as $table => $records) {
+            foreach ($records as $uid => $changedFields) {
+                if (isset($translationQueue[$table][$uid])) {
+                    continue;
+                }
+                $run->rememberChanges($table, $uid, $changedFields);
+                foreach ($targetLanguages as $language) {
+                    $run->rememberExisting($table, $uid, $language, (bool)Records::getRecordTranslation($table, $uid, $language));
+                }
             }
         }
         $parents = [];
