@@ -76,7 +76,7 @@
             "cms-package-dir": "{$vendor-dir}/typo3/cms",
             "web-dir": ".Build/public",
             "extension-key": "autotranslate",
-            "version": "3.7.0",
+            "version": "3.8.0",
             "Package": {
                 "providesPackages": {
                     "deeplcom/deepl-php": "",
