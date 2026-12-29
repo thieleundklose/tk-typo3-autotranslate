@@ -516,7 +516,7 @@ class TranslationHelper
      * @return string|null
      * @throws SiteNotFoundException
      */
-    public static function apiKey(?int $pageId = null): array
+    public static function apiKey(?int $pageId = null, ?Site $siteOverride = null): array
     {
         $siteFinder = GeneralUtility::makeInstance(SiteFinder::class);
 
@@ -530,7 +530,7 @@ class TranslationHelper
 
         if ($pageId) {
             try {
-                $site = $siteFinder->getSiteByPageId($pageId);
+                $site = $siteOverride ?? $siteFinder->getSiteByPageId($pageId);
                 $configuration = $site->getConfiguration();
                 if ($configuration['deeplAuthKey'] ?? null) {
                     return [
@@ -564,6 +564,9 @@ class TranslationHelper
         // get first apiKey from site configuration
         $sites = $siteFinder->getAllSites();
         foreach ($sites as $site) {
+            if ($siteOverride !== null && $site->getRootPageId() === $siteOverride->getRootPageId()) {
+                $site = $siteOverride;
+            }
             $configuration = $site->getConfiguration();
             if ($configuration['deeplAuthKey'] ?? null) {
                 return [

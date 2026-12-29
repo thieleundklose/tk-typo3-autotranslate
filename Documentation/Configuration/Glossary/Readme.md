@@ -35,18 +35,20 @@ For sites that use AutoTranslate glossaries with DeepL, AutoTranslate prepares a
 1. In **Web > Glossaries**, choose a page or sysfolder and create a glossary. Select its **Source language** and **Target language** once, then add the source and target text for each term. The selectors show flags and list the languages of the relevant site tree above the other TYPO3 languages. A saved language remains selectable after it is removed from the site configuration. In the Site configuration, set an explicit translation source and the target languages.
 2. Select a glossary at the top of the module. Its terms load automatically. Enter the source term and its translation in the first table row, then choose **Add term**. Select **Edit** on an existing row to edit it in place. The **Hidden** switch in an editable row takes effect when you save the row. The switch in a regular row saves to the draft immediately. **Remove** asks for confirmation in the same row.
 
-3. Publish the glossary in the module with the publication permission. The CLI also offers a preview and publication.
+3. Set the site's glossary mode to **AutoTranslate**. Publish the glossary in the module with the publication permission. The CLI also offers a preview and publication.
 
    ```bash
    vendor/bin/typo3 autotranslate:glossary:publish --glossary=42 --dry-run
    vendor/bin/typo3 autotranslate:glossary:publish --glossary=42
    ```
 
-4. Use **AutoTranslate** as the site's glossary mode. Glossaries on the site root apply throughout that site. A glossary on a section page applies to it and to its descendants. The closest definition wins for the same source term and language pair. Use **Additional AutoTranslate glossaries** in the page properties to reference an allowed glossary stored in a separate folder.
+4. Glossaries on the site root apply throughout that site. A glossary on a section page applies to it and to its descendants. The closest definition wins for the same source term and language pair. Use **Additional AutoTranslate glossaries** in the page properties to reference an allowed glossary stored in a separate folder.
 
 Use one glossary per language pair. Changes to its pair take effect for all terms at the next publication. Older AutoTranslate glossaries with a single pair stored per term adopt that pair on publication. Older glossaries containing several pairs retain their existing terms. Create a separate glossary per pair when reorganizing them.
 
 For terminology shared by multiple sites, mark the glossary **Global** and enter its record ID in **Global AutoTranslate glossaries** in each site's configuration. Each site uses its own language configuration and translation credentials. Terms in the rootline can override global terms. For nested sites, inheritance ends at the nested site's root.
+
+Publishing prepares dictionaries for sites that use AutoTranslate glossaries. When you enable that mode in Site Configuration, AutoTranslate prepares the published dictionaries before saving. On live pages, editing **Additional AutoTranslate glossaries** or moving a page to another branch prepares the resulting dictionaries before the change takes effect. The module also checks the remaining dictionaries before applying a change to the visibility or placement of a published glossary.
 
 ### Other translation providers
 
@@ -58,7 +60,7 @@ Select an AutoTranslate glossary in **Web > Glossaries** and click **Synchronize
 
 For an existing publication, AutoTranslate checks the saved draft against the published terms and checks the local DeepL binding for the checksum of each effective dictionary. It highlights **Synchronize** when changes or missing bindings require attention. Open the comparison to verify the entries currently stored at DeepL. The confirmation synchronizes and publishes the draft in one step. The account view also offers publication with a new DeepL glossary when a separate dictionary is needed.
 
-Select the effective AutoTranslate dictionary and an existing DeepL glossary, then compare their entries. AutoTranslate includes inherited and global terms in the comparison. If the entries match, you can publish using the existing dictionary. If they differ, review the changes and explicitly confirm synchronization and publication. For a glossary already managed by AutoTranslate, DeepL replaces or adds the selected language pair under the same glossary ID. Applications sharing that dictionary will use the synchronized terms. AutoTranslate blocks changes when another page context still needs different entries in the same dictionary. Additional combinations in the publication are prepared through the standard publication flow.
+Select the effective AutoTranslate dictionary and an existing DeepL glossary, then compare their entries. AutoTranslate includes inherited and global terms in the comparison. If the entries match, you can publish using the existing dictionary. If they differ, review the changes and explicitly confirm synchronization and publication. For a glossary already managed by AutoTranslate, DeepL replaces or adds the selected language pair under the same glossary ID. Applications sharing that dictionary will use the synchronized terms. AutoTranslate blocks changes when another page context still needs different entries in the same dictionary or a shared link would push a site beyond DeepL's five-glossary limit. Additional combinations in the publication are prepared through the standard publication flow.
 
 The comparison prefers an existing exact regional dictionary, such as EN → DE-CH, and falls back to a base dictionary such as EN → DE. A glossary directly assigned to a site language outside an editor's scope can only be synchronized by an administrator.
 

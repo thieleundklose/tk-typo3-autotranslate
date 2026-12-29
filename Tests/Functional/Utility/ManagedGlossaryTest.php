@@ -217,10 +217,11 @@ final class ManagedGlossaryTest extends FunctionalTestCase
             'source_lang' => 'en', 'target_lang' => 'de', 'entry_count' => 1,
         ]]];
         $edition = "Service\tDienst";
+        $existingName = '';
         $requests = $this->createMock(RequestFactory::class);
         $requests->method('request')->willReturnCallback(static function (
             string $uri, string $method, array $options
-        ) use ($remote, &$edition, &$translations, &$reads): Response {
+        ) use ($remote, &$existingName, &$edition, &$translations, &$reads): Response {
             self::assertSame('DeepL-Auth-Key example:fx', $options['headers']['Authorization']);
             if ($uri === 'https://api-free.deepl.com/v2/translate') {
                 self::assertSame('POST', $method);
@@ -230,8 +231,8 @@ final class ManagedGlossaryTest extends FunctionalTestCase
                 ]]], JSON_THROW_ON_ERROR));
             }
             if ($uri === 'https://api-free.deepl.com/v3/glossaries') {
-                $result = $method === 'POST' ? ['name' => $options['json']['name']] + $remote : ['glossaries' => []];
-                return new Response(200, [], json_encode($result, JSON_THROW_ON_ERROR));
+                self::assertSame('GET', $method);
+                return new Response(200, [], json_encode(['glossaries' => [['name' => $existingName] + $remote]], JSON_THROW_ON_ERROR));
             }
             if (preg_match('~/v3/glossaries/([^/]+)/entries\\?source_lang=en&target_lang=(de|fr)$~D', $uri, $match)) {
                 [, $id, $target] = $match;
@@ -245,6 +246,9 @@ final class ManagedGlossaryTest extends FunctionalTestCase
             self::fail('Unexpected DeepL request: ' . $uri);
         });
         $store = new DeepLTerminologyStore($this->getConnectionPool(), $requests);
+        $existingName = 'AutoTranslate ' . $store->fingerprint('example:fx', new Terminology('EN', 'DE', [
+            ['source' => 'Service', 'target' => 'Support'],
+        ]));
         GeneralUtility::getContainer()->set(RequestFactory::class, $requests);
         $service = $this->setUpGlossaries(null, $store, 'autotranslate', [
             1 => 'one,two,published,three,four,published',
@@ -503,6 +507,27 @@ final class ManagedGlossaryTest extends FunctionalTestCase
                 self::assertSame('french', $saved[2][DeepLTerminologyStore::SITE_LANGUAGE_FIELD]);
 
                 $body = $saveRequest->getParsedBody();
+                $pool = $this->getConnectionPool();
+                (new TerminologyRepository($pool))->publish(12, [[
+                    'source_language' => 'en', 'target_language' => 'de', 'source_term' => 'Service', 'target_term' => 'Support',
+                ]]);
+                $store = GeneralUtility::makeInstance(DeepLTerminologyStore::class);
+                $terms = new Terminology('EN', 'DE-CH', [['source' => 'Service', 'target' => 'Support']]);
+                $pool->getConnectionForTable('tx_autotranslate_glossary_resource')->insert('tx_autotranslate_glossary_resource', [
+                    'fingerprint' => $store->fingerprint('example:fx', $terms), 'remote_id' => 'german',
+                    'source_lang' => 'en', 'target_lang' => 'de',
+                ]);
+                $field = DeepLTerminologyStore::SITE_LANGUAGE_FIELD;
+                $body['data']['site_language'][1][$field] = 'one,two,three,four,five';
+                $middleware->process($saveRequest->withParsedBody($body), $handler);
+                $saved = $sites->getAllSites(false)['main']->getConfiguration()['languages'];
+                self::assertSame(['german', 'more-german'], $saved[1][$field]);
+
+                $body['data']['site_language'][1][$field] = 'one,two,three,four,german';
+                $middleware->process($saveRequest->withParsedBody($body), $handler);
+                $saved = $sites->getAllSites(false)['main']->getConfiguration()['languages'];
+                self::assertSame(['one', 'two', 'three', 'four', 'german'], $saved[1][$field]);
+
                 $body['data']['site_language'][1][DeepLTerminologyStore::SITE_LANGUAGE_FIELD] = '';
                 $middleware->process($saveRequest->withParsedBody($body), $handler);
                 $saved = $sites->getAllSites(false)['main']->getConfiguration()['languages'];
@@ -566,6 +591,10 @@ final class ManagedGlossaryTest extends FunctionalTestCase
         $requests->method('request')->willReturnCallback(static function (
             string $uri, string $method, array $options
         ) use (&$created, &$rejectPreparation): Response {
+            if (str_ends_with($uri, '/glossaries/removed-remotely')) {
+                self::assertSame('GET', $method);
+                return new Response(404);
+            }
             self::assertStringEndsWith('/v3/glossaries', $uri);
             if ($method === 'GET') {
                 return new Response(200, [], '{"glossaries":[]}');
@@ -595,6 +624,11 @@ final class ManagedGlossaryTest extends FunctionalTestCase
 
         $table = TerminologyRepository::GLOSSARY;
         $repository = new TerminologyRepository($pool);
+        $remaining = new Terminology('EN', 'DE', [['source' => 'Account', 'target' => 'Konto']]);
+        $pool->getConnectionForTable('tx_autotranslate_glossary_resource')->insert('tx_autotranslate_glossary_resource', [
+            'fingerprint' => $store->fingerprint('example:fx', $remaining), 'remote_id' => 'removed-remotely',
+            'source_lang' => 'en', 'target_lang' => 'de',
+        ]);
         $rejectPreparation = true;
         $handler = GeneralUtility::makeInstance(DataHandler::class);
         $handler->start([$table => [11 => ['hidden' => 1]]], []);
@@ -612,6 +646,82 @@ final class ManagedGlossaryTest extends FunctionalTestCase
         $remaining = $service->effectiveTerminology(3, 1, 'EN', 'DE');
         self::assertSame([['source' => 'Account', 'target' => 'Konto']], $remaining->entries);
         self::assertSame('remote-3', $store->getId('example:fx', $remaining));
+    }
+
+    public function testPageAssignmentPreparesNewEffectiveDictionaryBeforeSaving(): void
+    {
+        $created = 0;
+        $quotaReached = true;
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->method('request')->willReturnCallback(static function (
+            string $uri, string $method, array $options
+        ) use (&$created, &$quotaReached): Response {
+            self::assertStringEndsWith('/v3/glossaries', $uri);
+            if ($method === 'GET') {
+                return new Response(200, [], '{"glossaries":[]}');
+            }
+            if ($quotaReached && $created === 1) {
+                return new Response(456);
+            }
+            $dictionary = $options['json']['dictionaries'][0];
+            return new Response(201, [], json_encode([
+                'glossary_id' => 'remote-' . ++$created,
+                'name' => $options['json']['name'],
+                'dictionaries' => [[
+                    'source_lang' => 'en', 'target_lang' => 'de', 'entry_count' => count(explode("\n", $dictionary['entries'])),
+                ]],
+            ], JSON_THROW_ON_ERROR));
+        });
+        $pool = $this->getConnectionPool();
+        $store = new DeepLTerminologyStore($pool, $requests);
+        $service = $this->setUpGlossaries(null, $store);
+        $pool->getConnectionForTable(TerminologyRepository::GLOSSARY)->insert(TerminologyRepository::GLOSSARY, [
+            'uid' => 13, 'pid' => 20, 'title' => 'Additional terms', 'is_global' => 1,
+            'source_language' => 'en', 'target_language' => 'de',
+        ]);
+        $pool->getConnectionForTable(TerminologyRepository::ENTRY)->insert(TerminologyRepository::ENTRY, [
+            'glossary' => 13, 'pid' => 20, 'source_term' => 'Portal', 'target_term' => 'Portal',
+        ]);
+        $service->publish(12);
+        $service->publish(13);
+
+        foreach ([true, false] as $quotaReached) {
+            $handler = GeneralUtility::makeInstance(DataHandler::class);
+            $handler->start(['pages' => [3 => [TerminologyRepository::PAGE_RELATION => 'tx_autotranslate_glossary_13']]], []);
+            $handler->process_datamap();
+            $terms = $service->effectiveTerminology(3, 1, 'EN', 'DE');
+            self::assertSame($quotaReached, $handler->errorLog !== []);
+            self::assertCount($quotaReached ? 1 : 2, $terms->entries);
+            self::assertSame($quotaReached ? 'remote-1' : 'remote-2', $store->getId('example:fx', $terms));
+        }
+    }
+
+    public function testPublicationDoesNotContactDeepLForDisabledSites(): void
+    {
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->expects(self::never())->method('request');
+        $service = $this->setUpGlossaries(null, new DeepLTerminologyStore($this->getConnectionPool(), $requests), 'off');
+        self::assertSame(['scopes' => 0, 'combinations' => 0, 'entries' => 1], $service->publish(12));
+    }
+
+    public function testPublicationLeavesDraftUnpublishedIfItWouldAddASixthGlossary(): void
+    {
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->expects(self::once())->method('request')->willReturnCallback(static function (string $uri, string $method): Response {
+            self::assertSame('GET', $method);
+            return new Response(200, [], '{"glossaries":[]}');
+        });
+        $pool = $this->getConnectionPool();
+        $service = $this->setUpGlossaries(null, new DeepLTerminologyStore($pool, $requests), 'autotranslate', [
+            1 => 'one,two,three,four,five',
+        ]);
+        try {
+            $service->publish(12);
+            self::fail('Expected publication to fail before updating the snapshot.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('This translation would use 6', $error->getMessage());
+        }
+        self::assertEmpty((new TerminologyRepository($pool))->find(12)['published_terms']);
     }
 
     public function testDeepLSynchronizationReusesExistingGlossaryAndProtectsOtherScopes(): void
@@ -950,11 +1060,293 @@ final class ManagedGlossaryTest extends FunctionalTestCase
         }
         $comparison = $store->compare($key, $remote, $draft);
         self::assertTrue($comparison['matches']);
+        // A second key on the same account has already linked this exact revision.
+        $secondKey = 'second-key:fx';
+        $store->synchronize($secondKey, $remote, $draft, $comparison);
+        $legacyKey = 'legacy-key:fx';
+        $pool->getConnectionForTable('tx_autotranslate_glossary_resource')->insert('tx_autotranslate_glossary_resource', [
+            'fingerprint' => $store->fingerprint($legacyKey, $draft), 'remote_id' => 'existing', 'source_lang' => 'en', 'target_lang' => 'de',
+        ]);
         $store->synchronize($key, $remote, $draft, $comparison);
         self::assertSame('', $store->boundId($key, $old));
         self::assertSame('existing', $store->boundId($key, $draft));
         self::assertSame('existing', $store->boundId($key, $french));
+        self::assertSame('existing', $store->boundId($secondKey, $draft));
+        self::assertSame('existing', $store->boundId($legacyKey, $draft));
         self::assertSame(1, $writes);
+    }
+
+
+    public function testSynchronizingChangedEntriesKeepsCompatibleLegacyBindings(): void
+    {
+        $resource = ['glossary_id' => 'shared', 'name' => 'Shared', 'dictionaries' => [[
+            'source_lang' => 'en', 'target_lang' => 'de', 'entry_count' => 1,
+        ]]];
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->method('request')->willReturnCallback(static function (string $uri, string $method): Response {
+            return $method === 'PUT'
+                ? new Response(200, [], '{"source_lang":"en","target_lang":"de","entry_count":1}')
+                : new Response(200, [], '{"dictionaries":[{"source_lang":"en","target_lang":"de","entries_format":"tsv","entries":"Service\tRemote change"}]}');
+        });
+        $pool = $this->getConnectionPool();
+        $store = new DeepLTerminologyStore($pool, $requests);
+        $terms = new Terminology('EN', 'DE', [['source' => 'Service', 'target' => 'Support']]);
+        $legacy = $pool->getConnectionForTable('tx_autotranslate_glossary_resource');
+        foreach (['second:fx', 'third:fx'] as $key) {
+            $legacy->insert('tx_autotranslate_glossary_resource', [
+                'fingerprint' => $store->fingerprint($key, $terms), 'remote_id' => 'shared',
+                'source_lang' => 'en', 'target_lang' => 'de',
+            ]);
+        }
+        $old = new Terminology('EN', 'DE', [['source' => 'Service', 'target' => 'Remote change']]);
+        $legacy->insert('tx_autotranslate_glossary_resource', [
+            'fingerprint' => $store->fingerprint('first:fx', $old), 'remote_id' => 'shared',
+            'source_lang' => 'en', 'target_lang' => 'de',
+        ]);
+        $comparison = $store->compare('first:fx', $resource, $terms);
+        self::assertFalse($comparison['matches']);
+        self::assertSame('', $store->synchronizationBlock('shared', $terms, [['second:fx', $terms]], $comparison));
+        $store->rememberLegacyBindings('shared', [['first:fx', $old], ['second:fx', $terms]]);
+        $store->synchronize('first:fx', $resource, $terms, $comparison);
+        self::assertSame('', $store->boundId('first:fx', $old));
+        self::assertSame('shared', $store->boundId('first:fx', $terms));
+        self::assertSame('shared', $store->boundId('second:fx', $terms));
+        self::assertSame('shared', $store->boundId('third:fx', $terms));
+    }
+
+    public function testBulkMoveChecksTheTermsRemainingAfterEachCommand(): void
+    {
+        $remote = [];
+        $rejectCombined = true;
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->method('request')->willReturnCallback(static function (
+            string $uri, string $method, array $options
+        ) use (&$remote, &$rejectCombined): Response {
+            if ($method === 'POST') {
+                $id = 'remote-' . (count($remote) + 1);
+                $dictionary = $options['json']['dictionaries'][0];
+                $count = count(explode("\n", $dictionary['entries']));
+                if ($rejectCombined && $count > 1) {
+                    return new Response(456);
+                }
+                $remote[$id] = [
+                    'name' => $options['json']['name'],
+                    'glossary_id' => $id,
+                    'dictionaries' => [$dictionary + ['entry_count' => $count]],
+                ];
+                return new Response(201, [], json_encode($remote[$id], JSON_THROW_ON_ERROR));
+            }
+            if (str_ends_with($uri, '/glossaries')) {
+                return new Response(200, [], json_encode(['glossaries' => array_values($remote)], JSON_THROW_ON_ERROR));
+            }
+            preg_match('~/glossaries/([^/?]+)~', $uri, $match);
+            return new Response(200, [], json_encode($remote[$match[1]], JSON_THROW_ON_ERROR));
+        });
+        $pool = $this->getConnectionPool();
+        $store = new DeepLTerminologyStore($pool, $requests);
+        $service = $this->setUpGlossaries(null, $store);
+        $pool->getConnectionForTable('pages')->insert('pages', ['uid' => 6, 'pid' => 1, 'title' => 'Destination', 'doktype' => 254]);
+        $pool->getConnectionForTable(TerminologyRepository::GLOSSARY)->update(TerminologyRepository::GLOSSARY, ['pid' => 2], ['uid' => 11]);
+        $pool->getConnectionForTable(TerminologyRepository::GLOSSARY)->update(TerminologyRepository::GLOSSARY, ['pid' => 4], ['uid' => 12]);
+        $pool->getConnectionForTable(TerminologyRepository::ENTRY)->update(
+            TerminologyRepository::ENTRY, ['source_term' => 'Account', 'target_term' => 'Konto'], ['glossary' => 12]
+        );
+        $service->publish(11);
+        $service->publish(12);
+
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start([], [TerminologyRepository::GLOSSARY => [11 => ['move' => 6], 12 => ['move' => 6]]]);
+        $handler->process_cmdmap();
+        self::assertStringContainsString('DeepL could not prepare the terminology', implode(' ', $handler->errorLog));
+        $repository = new TerminologyRepository($pool);
+        self::assertSame(6, (int)$repository->find(11)['pid']);
+        self::assertSame(4, (int)$repository->find(12)['pid']);
+        self::assertNotSame('', $store->getId('example:fx', $service->effectiveTerminology(6, 1, 'EN', 'DE')));
+
+        $rejectCombined = false;
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start([], [TerminologyRepository::GLOSSARY => [12 => ['move' => 6]]]);
+        $handler->process_cmdmap();
+        self::assertSame([], $handler->errorLog);
+        $terms = $service->effectiveTerminology(6, 1, 'EN', 'DE');
+        self::assertCount(2, $terms->entries);
+        self::assertSame('remote-3', $store->getId('example:fx', $terms));
+    }
+
+
+    public function testMovingPagePreparesNewInheritedDictionary(): void
+    {
+        $count = 0;
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->method('request')->willReturnCallback(static function (string $uri, string $method, array $options) use (&$count): Response {
+            if ($method === 'GET') {
+                return new Response(200, [], '{"glossaries":[]}');
+            }
+            $dictionary = $options['json']['dictionaries'][0];
+            return new Response(201, [], json_encode([
+                'glossary_id' => 'remote-' . ++$count, 'name' => $options['json']['name'],
+                'dictionaries' => [$dictionary + ['entry_count' => count(explode("\n", $dictionary['entries']))]],
+            ], JSON_THROW_ON_ERROR));
+        });
+        $pool = $this->getConnectionPool();
+        $store = new DeepLTerminologyStore($pool, $requests);
+        $service = $this->setUpGlossaries(null, $store);
+        $glossaries = $pool->getConnectionForTable(TerminologyRepository::GLOSSARY);
+        $glossaries->update(TerminologyRepository::GLOSSARY, ['pid' => 4], ['uid' => 11]);
+        $glossaries->update(TerminologyRepository::GLOSSARY, ['pid' => 3], ['uid' => 12]);
+        $pool->getConnectionForTable(TerminologyRepository::ENTRY)->update(
+            TerminologyRepository::ENTRY, ['source_term' => 'Account', 'target_term' => 'Konto'], ['glossary' => 12]
+        );
+        $service->publish(11);
+        $service->publish(12);
+        $handler = GeneralUtility::makeInstance(DataHandler::class);
+        $handler->start([], ['pages' => [3 => ['move' => 4]]]);
+        $handler->process_cmdmap();
+        self::assertSame([], $handler->errorLog);
+        self::assertSame(4, (int)Records::getRecord('pages', 3)['pid']);
+        $cache = GeneralUtility::makeInstance(\TYPO3\CMS\Core\Cache\CacheManager::class);
+        $cache->getCache('runtime')->flush();
+        $cache->getCache('rootline')->flush();
+        if (method_exists(\TYPO3\CMS\Core\Utility\RootlineUtility::class, 'purgeCaches')) {
+            \TYPO3\CMS\Core\Utility\RootlineUtility::purgeCaches();
+        }
+        try {
+            $terms = $service->effectiveTerminology(3, 1, 'EN', 'DE');
+            self::assertCount(2, $terms->entries);
+            self::assertSame('remote-3', $store->getId('example:fx', $terms));
+        } finally {
+            if (method_exists(\TYPO3\CMS\Core\Utility\RootlineUtility::class, 'purgeCaches')) {
+                \TYPO3\CMS\Core\Utility\RootlineUtility::purgeCaches();
+            }
+        }
+    }
+
+    public function testSiteActivationPreparesAlreadyPublishedTermsBeforeSaving(): void
+    {
+        $quotaReached = true;
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->method('request')->willReturnCallback(static function (string $uri, string $method, array $options) use (&$quotaReached): Response {
+            self::assertSame('DeepL-Auth-Key example:fx', $options['headers']['Authorization']);
+            if ($method === 'GET') {
+                return new Response(200, [], '{"glossaries":[]}');
+            }
+            if ($quotaReached) {
+                return new Response(456);
+            }
+            return new Response(201, [], json_encode([
+                'glossary_id' => 'active', 'name' => $options['json']['name'],
+                'dictionaries' => [['source_lang' => 'en', 'target_lang' => 'de', 'entry_count' => 1]],
+            ], JSON_THROW_ON_ERROR));
+        });
+        $store = new DeepLTerminologyStore($this->getConnectionPool(), $requests);
+        putenv('AUTOTRANSLATE_TEST_GLOSSARY_KEY=example:fx');
+        $service = $this->setUpGlossaries(null, $store, 'off', [], [], [], '%env(AUTOTRANSLATE_TEST_GLOSSARY_KEY)%');
+        $service->publish(12);
+        $this->withValidDeepLStatus(function () use ($service, $store, &$quotaReached): void {
+            TranslationCacheService::getLanguageList('deepl_source_languages_' . md5('example:fx'), static fn (): array => [['English', 'EN']]);
+            TranslationCacheService::getLanguageList('deepl_target_languages_' . md5('example:fx'), static fn (): array => [['German', 'DE'], ['French', 'FR']]);
+            $legacy = (new Typo3Version())->getMajorVersion() < 12;
+            $router = GeneralUtility::makeInstance(Router::class);
+            $route = $router->match($router->getRouteCollection()->get($legacy ? 'site_configuration' : 'site_configuration.save')->getPath());
+            $request = (new ServerRequest('https://example.test/typo3' . $route->getPath(), 'POST'))
+                ->withQueryParams(['site' => 'main', 'action' => 'save'])
+                ->withAttribute('route', $route)
+                ->withAttribute('applicationType', SystemEnvironmentBuilder::REQUESTTYPE_BE)
+                ->withParsedBody([
+                    'doSave' => 1, '_savedok' => 1,
+                    'data' => ['site' => [1 => ['identifier' => 'main', 'languages' => '0,1,2', 'autotranslateGlossaryMode' => 'autotranslate', 'deeplAuthKey' => '%env(AUTOTRANSLATE_TEST_GLOSSARY_KEY)%']]],
+                ]);
+            $request = $request->withAttribute('normalizedParams', NormalizedParams::createFromRequest($request));
+            $handler = new class ($legacy) implements RequestHandlerInterface {
+                private bool $legacy;
+
+                public function __construct(bool $legacy)
+                {
+                    $this->legacy = $legacy;
+                }
+
+                public function handle(ServerRequestInterface $request): ResponseInterface
+                {
+                    $locker = GeneralUtility::makeInstance(\TYPO3\CMS\Core\Locking\LockFactory::class)
+                        ->createLocker('autotranslate-terminology-publish');
+                    try {
+                        $locked = $locker->acquire(
+                            \TYPO3\CMS\Core\Locking\LockingStrategyInterface::LOCK_CAPABILITY_EXCLUSIVE
+                            | \TYPO3\CMS\Core\Locking\LockingStrategyInterface::LOCK_CAPABILITY_NOBLOCK
+                        );
+                        if ($locked) {
+                            $locker->release();
+                            ManagedGlossaryTest::fail('The publication lock must cover the site write.');
+                        }
+                    } catch (\TYPO3\CMS\Core\Locking\Exception\LockAcquireWouldBlockException $error) {
+                        // A concurrent publication has to wait until the configuration is on disk.
+                    }
+                    $controller = GeneralUtility::makeInstance(SiteConfigurationController::class);
+                    return $this->legacy ? $controller->handleRequest($request) : $controller->saveAction($request);
+                }
+            };
+            $previous = $GLOBALS['TYPO3_REQUEST'] ?? null;
+            $GLOBALS['TYPO3_REQUEST'] = $request;
+            try {
+                $middleware = new SiteGlossarySelection();
+                $siteFinder = GeneralUtility::makeInstance(SiteFinder::class);
+                $middleware->process($request, $handler);
+                self::assertSame('off', $siteFinder->getAllSites(false)['main']->getConfiguration()['autotranslateGlossaryMode']);
+                $quotaReached = false;
+                $middleware->process($request, $handler);
+                self::assertSame('autotranslate', $siteFinder->getAllSites(false)['main']->getConfiguration()['autotranslateGlossaryMode']);
+                self::assertSame('active', $store->getId('example:fx', $service->effectiveTerminology(3, 1, 'EN', 'DE')));
+            } finally {
+                putenv('AUTOTRANSLATE_TEST_GLOSSARY_KEY');
+                $GLOBALS['TYPO3_REQUEST'] = $previous;
+            }
+        });
+    }
+
+    public function testRebindingSharedRevisionProtectsTheOtherSitesGlossaryLimit(): void
+    {
+        $resource = ['glossary_id' => 'new', 'name' => 'Other glossary', 'dictionaries' => [[
+            'source_lang' => 'en', 'target_lang' => 'de', 'entry_count' => 1,
+        ]]];
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->method('request')->willReturnCallback(static function (string $uri, string $method) use ($resource): Response {
+            self::assertSame('GET', $method);
+            return str_contains($uri, '/entries?')
+                ? new Response(200, [], '{"dictionaries":[{"source_lang":"en","target_lang":"de","entries_format":"tsv","entries":"Service\tSupport"}]}')
+                : new Response(200, [], json_encode(['glossaries' => [$resource]], JSON_THROW_ON_ERROR));
+        });
+        $pool = $this->getConnectionPool();
+        $store = new DeepLTerminologyStore($pool, $requests);
+        $service = $this->setUpGlossaries(null, $store, 'autotranslate', [1 => 'old,one,two,three'], [], [
+            1 => 'old,one,two,three,four',
+        ]);
+        $pool->getConnectionForTable(TerminologyRepository::GLOSSARY)->insert(TerminologyRepository::GLOSSARY, [
+            'uid' => 13, 'pid' => 5, 'title' => 'Nested terms', 'source_language' => 'en', 'target_language' => 'de',
+        ]);
+        $repository = new TerminologyRepository($pool);
+        foreach ([12, 13] as $id) {
+            $repository->publish($id, [[
+                'source_language' => 'en', 'target_language' => 'de', 'source_term' => 'Service', 'target_term' => 'Support',
+            ]]);
+        }
+        $key = 'example:fx';
+        $terms = $service->effectiveTerminology(5, 1, 'EN', 'DE');
+        $pool->getConnectionForTable('tx_autotranslate_glossary_resource')->insert('tx_autotranslate_glossary_resource', [
+            'fingerprint' => $store->fingerprint($key, $terms), 'remote_id' => 'old', 'source_lang' => 'en', 'target_lang' => 'de',
+        ]);
+        $combination = array_key_first($service->deepLCombinations(12, $key));
+        $comparison = $service->compareDeepL(12, $key, $combination, $resource);
+        self::assertTrue($comparison['matches']);
+        self::assertStringContainsString('Page 5, language 1.', $comparison['blocked']);
+        try {
+            $service->publish(12, false, [
+                'apiKey' => $key, 'remoteId' => 'new', 'combination' => $combination, 'fingerprint' => $comparison['fingerprint'],
+            ]);
+            self::fail('Expected publication to protect the other site.');
+        } catch (\RuntimeException $error) {
+            self::assertStringContainsString('This translation would use 6', $error->getMessage());
+        }
+        self::assertSame('old', $store->getId($key, $terms));
     }
 
     private function setUpGlossaries(
@@ -962,7 +1354,9 @@ final class ManagedGlossaryTest extends FunctionalTestCase
         ?DeepLTerminologyStore $store = null,
         string $glossaryMode = 'autotranslate',
         array $deepLSelections = [],
-        array $deepLTargetLanguages = []
+        array $deepLTargetLanguages = [],
+        array $nestedDeepLSelections = [],
+        string $apiKey = 'example:fx'
     ): ManagedGlossaryService {
         if ($provider !== null) {
             GeneralUtility::getContainer()->set(RecordingTerminologyProvider::class, $provider);
@@ -984,7 +1378,7 @@ final class ManagedGlossaryTest extends FunctionalTestCase
         $writer = GeneralUtility::makeInstance($siteWriter);
         $defaults = [
             'autotranslateGlossaryMode' => $glossaryMode,
-            'deeplAuthKey' => 'example:fx',
+            'deeplAuthKey' => $apiKey,
             'autotranslateTtContentEnabled' => true,
             'autotranslateTtContentTextfields' => 'header',
             'languages' => [
@@ -1000,6 +1394,9 @@ final class ManagedGlossaryTest extends FunctionalTestCase
             $defaults['languages'][$languageId]['deeplTargetLang'] = $code;
         }
         $writer->write('main', ['rootPageId' => 1, 'base' => 'https://example.test/', 'autotranslateGlobalGlossaries' => '10'] + $defaults);
+        foreach ($nestedDeepLSelections as $languageId => $ids) {
+            $defaults['languages'][$languageId][DeepLTerminologyStore::SITE_LANGUAGE_FIELD] = $ids;
+        }
         $writer->write('nested', ['rootPageId' => 5, 'base' => 'https://nested.example.test/'] + $defaults);
 
         $glossaries = $this->getConnectionPool()->getConnectionForTable(TerminologyRepository::GLOSSARY);

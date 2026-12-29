@@ -32,6 +32,7 @@ CREATE TABLE tx_autotranslate_glossary_resource (
     remote_id varchar(64) DEFAULT '' NOT NULL,
     source_lang varchar(63) DEFAULT '' NOT NULL,
     target_lang varchar(63) DEFAULT '' NOT NULL,
+    dictionary_checksum char(64) DEFAULT '' NOT NULL,
     PRIMARY KEY (fingerprint),
     KEY remote_dictionary (remote_id, source_lang, target_lang)
 );

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace ThieleUndKlose\Autotranslate\Service;
 
+use Psr\Http\Message\ResponseInterface;
+
 use ThieleUndKlose\Autotranslate\Domain\Repository\TerminologyRepository;
 use ThieleUndKlose\Autotranslate\Translation\DeepLTranslationProvider;
 use ThieleUndKlose\Autotranslate\Translation\GlossaryMode;
@@ -15,6 +17,7 @@ use ThieleUndKlose\Autotranslate\Translation\TranslationProviderFactory;
 use ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface;
 use ThieleUndKlose\Autotranslate\Utility\TranslationHelper;
 use TYPO3\CMS\Core\Authentication\BackendUserAuthentication;
+use TYPO3\CMS\Core\Exception\Page\PageNotFoundException;
 use TYPO3\CMS\Core\Exception\SiteNotFoundException;
 use TYPO3\CMS\Core\Locking\LockFactory;
 use TYPO3\CMS\Core\Site\Entity\Site;
@@ -88,6 +91,7 @@ final class ManagedGlossaryService
             throw new \RuntimeException('Another glossary publication is running.');
         }
         try {
+            $this->siteFinder->getAllSites(false);
             $resumeReplacement = !$dryRun && !empty($synchronization['resumeReplacement']);
             $publishedOnly = $editor !== null && $synchronization !== []
                 && !GlossaryPermissions::allows($editor, GlossaryPermissions::PUBLISH);
@@ -99,13 +103,21 @@ final class ManagedGlossaryService
                 }
             }
             [$terms, $inferredLanguagePair, $published] = $this->publicationTerms($glossaryId, $publishedOnly);
-            $plan = $this->publicationPlan($glossaryId, $terms, $published, $synchronization !== []);
+            $plan = $this->publicationPlan($glossaryId, $terms, $published, !$dryRun && !TranslationProviderFactory::usesCustomProvider());
             if ($editor !== null) {
                 $this->assertPlanPermission($editor, $plan);
             }
             if ($resumeReplacement) {
+                $apiKey = $synchronization['apiKey'];
+                $replacement = $this->deepL->pendingReplacement($apiKey, $glossaryId);
+                if ($replacement !== null) {
+                    $this->rememberPublishedBindings($glossaryId, $published, $replacement['previousId']);
+                }
                 $synchronization['combination'] = $this->deepL->resumeReplacement(
-                    $synchronization['apiKey'], $glossaryId, $plan['combinations']
+                    $apiKey, $glossaryId, $plan['combinations'],
+                    function (Terminology $dictionary, array $pair, ?string $id) use ($plan, $apiKey): void {
+                        $this->assertBindingGlossaryLimits($plan, $apiKey, $dictionary, $pair, $id);
+                    }
                 );
             }
             if (!$dryRun) {
@@ -127,13 +139,20 @@ final class ManagedGlossaryService
                         ) {
                             throw new \RuntimeException('Finish the pending DeepL replacement first.');
                         }
-                        $provider->prepareTerminology($terminology);
+                        if ($provider instanceof DeepLTranslationProvider) {
+                            $this->deepL->prepare($profileKey, $terminology, function (?string $id, array $pair) use ($plan, $profileKey, $terminology): void {
+                                $this->assertBindingGlossaryLimits($plan, $profileKey, $terminology, $pair, $id);
+                            });
+                        } else {
+                            $provider->prepareTerminology($terminology);
+                        }
                     }
                 }
                 if ($synchronization !== [] && !$resumeReplacement) {
                     [$glossary, $comparison] = $this->reviewSynchronization($glossaryId, $published, $plan, $synchronization, $editor);
                     $apiKey = $synchronization['apiKey'];
                     $dictionary = $plan['combinations'][$synchronization['combination']][1];
+                    $this->rememberPublishedBindings($glossaryId, $published, $glossary['glossary_id']);
                     if ($comparison['replaceWebVision']) {
                         $this->deepL->replaceWebVisionGlossary($apiKey, $glossaryId, $glossary, $dictionary, $comparison);
                     } else {
@@ -168,6 +187,12 @@ final class ManagedGlossaryService
         } finally {
             $lock->release();
         }
+    }
+
+    private function rememberPublishedBindings(int $glossaryId, array $published, string $remoteId): void
+    {
+        $plan = $this->publicationPlan($glossaryId, $published, $published, true);
+        $this->deepL->rememberLegacyBindings($remoteId, $plan['active']);
     }
 
     public function deepLCombinations(int $glossaryId, string $apiKey): array
@@ -240,14 +265,22 @@ final class ManagedGlossaryService
         $comparison = $this->deepL->compare($apiKey, $glossary, $terms);
         $comparison['replaceWebVision'] = $this->deepL->isLinkedToWebVision($glossary['glossary_id']);
         if ($comparison['blocked'] === '') {
-            $comparison['blocked'] = $this->deepL->synchronizationBlock(
-                $apiKey, $glossary['glossary_id'], $terms, $plan['active'], $comparison
-            );
+            $comparison['blocked'] = $this->deepL->synchronizationBlock($glossary['glossary_id'], $terms, $plan['active'], $comparison);
         }
         if ($comparison['replaceWebVision'] && $comparison['blocked'] === '') {
             $comparison['blocked'] = $canReplaceWebVision
                 ? $this->deepL->replacementBlock($glossary['glossary_id'])
                 : 'Only administrators can replace a WebVision glossary.';
+        }
+        if ($comparison['blocked'] === '') {
+            try {
+                $this->assertBindingGlossaryLimits(
+                    $plan, $apiKey, $terms, $comparison['pair'],
+                    $comparison['replaceWebVision'] ? null : $glossary['glossary_id']
+                );
+            } catch (\RuntimeException $error) {
+                $comparison['blocked'] = $error->getMessage();
+            }
         }
         return $comparison;
     }
@@ -397,52 +430,296 @@ final class ManagedGlossaryService
             foreach ($this->siteFinder->getAllSites() as $site) {
                 $pageIds[] = $site->getRootPageId();
             }
+            $prepared = [];
             foreach (array_unique(array_filter($pageIds)) as $pageId) {
                 try {
                     $site = $this->siteFinder->getSiteByPageId($pageId);
                 } catch (SiteNotFoundException $error) {
                     continue;
                 }
-                $configuration = $site->getConfiguration();
-                if (self::mode($configuration) !== GlossaryMode::NATIVE) {
+                if (self::mode($site->getConfiguration()) !== GlossaryMode::NATIVE) {
                     continue;
                 }
                 $before = $this->layers($site, $pageId);
                 $after = $this->layers($site, $pageId, [], $proposed);
-                if ($before === $after || !array_filter($after)) {
-                    continue;
-                }
-                $source = $site->getDefaultLanguage()->toArray()['deeplSourceLang'] ?? null;
-                $apiKey = (string)TranslationHelper::apiKey($site->getRootPageId())['key'];
-                if ($source === null || $source === '' || $apiKey === '') {
-                    continue;
-                }
-                foreach ($configuration['languages'] ?? [] as $language) {
-                    $languageId = (int)$language['languageId'];
-                    $target = $language['deeplTargetLang'] ?? '';
-                    if ($languageId === 0 || empty($language['enabled']) || $target === '') {
-                        continue;
-                    }
-                    $entries = $this->merge($site, $after, $languageId, $source, $target);
-                    if ($entries === [] || $entries === $this->merge($site, $before, $languageId, $source, $target)) {
-                        continue;
-                    }
-                    $terminology = $this->terminology($source, $target, $entries);
-                    if ($this->deepL->boundId($apiKey, $terminology) !== '') {
-                        continue;
-                    }
-                    try {
-                        $this->deepL->prepare($apiKey, $terminology);
-                    } catch (\RuntimeException | \JsonException $error) {
-                        throw new \RuntimeException(sprintf(
-                            'DeepL could not prepare the remaining terminology for %s → %s on page %d. %s',
-                            $source, $target, $pageId, $error->getMessage()
-                        ), 0, $error);
-                    }
-                }
+                $this->prepareChangedLayers($site, $pageId, $before, $after, $prepared);
             }
         } finally {
             $lock->release();
+        }
+    }
+
+    public function preparePageGlossaryChange(int $pageId, array $glossaryIds, bool $newPage): void
+    {
+        if ($pageId <= 0 || TranslationProviderFactory::usesCustomProvider()) {
+            return;
+        }
+        try {
+            $site = $this->siteFinder->getSiteByPageId($pageId);
+        } catch (SiteNotFoundException $error) {
+            return;
+        }
+        if (self::mode($site->getConfiguration()) !== GlossaryMode::NATIVE) {
+            return;
+        }
+        $lock = $this->lockFactory->createLocker(self::PUBLICATION_LOCK);
+        if (!$lock->acquire()) {
+            throw new \RuntimeException('Another glossary publication is running.');
+        }
+        try {
+            $prepared = [];
+            if ($newPage) {
+                $before = $this->layers($site, $pageId);
+                $after = $before;
+                $after[] = $this->referencedLayer($site, $glossaryIds, $this->repository->glossaries([], $glossaryIds));
+                $this->prepareChangedLayers($site, $pageId, $before, $after, $prepared);
+                return;
+            }
+            // An assignment changes the page itself and each descendant where the inherited layers change again.
+            foreach (array_unique(array_merge([$pageId], $this->repository->scopePages())) as $contextPageId) {
+                if (!$this->belongsToSite($contextPageId, $site)) {
+                    continue;
+                }
+                $before = $this->layers($site, $contextPageId);
+                $after = $this->layers($site, $contextPageId, [], [], [$pageId => $glossaryIds]);
+                $this->prepareChangedLayers($site, $contextPageId, $before, $after, $prepared);
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
+    public function preparePageMove(int $pageId, int $destination): void
+    {
+        if (TranslationProviderFactory::usesCustomProvider()) {
+            return;
+        }
+        try {
+            $destinationLine = array_values(GeneralUtility::makeInstance(RootlineUtility::class, $destination)->get());
+        } catch (PageNotFoundException $error) {
+            return;
+        }
+        if (in_array($pageId, array_map('intval', array_column($destinationLine, 'uid')), true)) {
+            return;
+        }
+        $projectedRootline = static function (array $line) use ($pageId, $destination, $destinationLine): array {
+            $line = array_values($line);
+            foreach ($line as $index => $page) {
+                if ((int)$page['uid'] === $pageId) {
+                    $line[$index]['pid'] = $destination;
+                    return array_merge(array_slice($line, 0, $index + 1), $destinationLine);
+                }
+            }
+            return $line;
+        };
+        $lock = $this->lockFactory->createLocker(self::PUBLICATION_LOCK);
+        if (!$lock->acquire()) {
+            throw new \RuntimeException('Another glossary publication is running.');
+        }
+        try {
+            $prepared = [];
+            $contexts = array_merge([$pageId], $this->repository->scopePages());
+            foreach ($this->siteFinder->getAllSites(false) as $site) {
+                $contexts[] = $site->getRootPageId();
+            }
+            $ownsGlossary = function (int $pid, Site $site) use ($projectedRootline): bool {
+                try {
+                    $line = $projectedRootline(GeneralUtility::makeInstance(RootlineUtility::class, $pid)->get());
+                    return $this->siteFinder->getSiteByPageId($pid, $line)->getRootPageId() === $site->getRootPageId();
+                } catch (PageNotFoundException | SiteNotFoundException $error) {
+                    return false;
+                }
+            };
+            foreach (array_unique($contexts) as $context) {
+                try {
+                    $line = GeneralUtility::makeInstance(RootlineUtility::class, $context)->get();
+                    $projected = $projectedRootline($line);
+                    $site = $this->siteFinder->getSiteByPageId($context, $projected);
+                } catch (PageNotFoundException | SiteNotFoundException $error) {
+                    continue;
+                }
+                if (self::mode($site->getConfiguration()) !== GlossaryMode::NATIVE) {
+                    continue;
+                }
+                try {
+                    $original = $this->siteFinder->getSiteByPageId($context, $line);
+                    $before = $original->getRootPageId() === $site->getRootPageId() ? $this->layers($site, $context, [], [], [], $line) : [];
+                } catch (SiteNotFoundException $error) {
+                    $before = [];
+                }
+                $after = $this->layers($site, $context, [], [], [], $projected, $ownsGlossary);
+                $this->prepareChangedLayers($site, $context, $before, $after, $prepared);
+            }
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function prepareChangedLayers(Site $site, int $pageId, array $before, array $after, array &$prepared): void
+    {
+        if ($before === $after || !array_filter($after)) {
+            return;
+        }
+        $source = $site->getDefaultLanguage()->toArray()['deeplSourceLang'] ?? '';
+        $apiKey = (string)TranslationHelper::apiKey($site->getRootPageId())['key'];
+        if ($source === '' || $apiKey === '') {
+            return;
+        }
+        foreach ($site->getConfiguration()['languages'] ?? [] as $language) {
+            $languageId = (int)$language['languageId'];
+            $target = $language['deeplTargetLang'] ?? '';
+            if ($languageId === 0 || empty($language['enabled']) || $target === '') {
+                continue;
+            }
+            $entries = $this->merge($site, $after, $languageId, $source, $target);
+            if ($entries === [] || $entries === $this->merge($site, $before, $languageId, $source, $target)) {
+                continue;
+            }
+            $terminology = $this->terminology($source, $target, $entries);
+            $key = $this->deepL->contextFingerprint($apiKey, $terminology);
+            try {
+                if (!isset($prepared[$key])) {
+                    $prepared[$key] = $this->deepL->prepare($apiKey, $terminology, function (?string $id) use ($language, $pageId): void {
+                        $this->assertGlossaryLimit($language, $id, $pageId);
+                    });
+                } else {
+                    $this->assertGlossaryLimit($language, $prepared[$key], $pageId);
+                }
+            } catch (\RuntimeException | \JsonException $error) {
+                throw new \RuntimeException(sprintf(
+                    'DeepL could not prepare the terminology for %s → %s on page %d. %s',
+                    $source, $target, $pageId, $error->getMessage()
+                ), 0, $error);
+            }
+        }
+    }
+
+    public function saveSiteGlossaryChange(Site $site, callable $save): ResponseInterface
+    {
+        $lock = $this->lockFactory->createLocker(self::PUBLICATION_LOCK);
+        if (!$lock->acquire()) {
+            throw new \RuntimeException('Another glossary publication is running.');
+        }
+        try {
+            $this->siteFinder->getAllSites(false);
+            try {
+                $previous = $this->siteFinder->getSiteByRootPageId($site->getRootPageId());
+            } catch (SiteNotFoundException $error) {
+                $previous = null;
+            }
+            $this->prepareSiteGlossaryChange($site, $previous);
+            return $save();
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function prepareSiteGlossaryChange(Site $site, ?Site $previous): void
+    {
+        $configuration = $site->getConfiguration();
+        if (!GlossaryMode::allowsSiteGlossaries($configuration) || TranslationProviderFactory::usesCustomProvider()) {
+            return;
+        }
+        $mode = self::mode($configuration);
+        $root = $site->getRootPageId();
+        $apiKey = (string)TranslationHelper::apiKey($root, $site)['key'];
+        $source = $site->getDefaultLanguage()->toArray()['deeplSourceLang'] ?? '';
+        $previousConfiguration = $previous === null ? [] : $previous->getConfiguration();
+        $native = $mode === GlossaryMode::NATIVE;
+        $prepareAll = $native && ($previous === null || self::mode($previousConfiguration) !== GlossaryMode::NATIVE
+            || $apiKey !== (string)TranslationHelper::apiKey($root, $previous)['key']
+            || $source !== ($previous->getDefaultLanguage()->toArray()['deeplSourceLang'] ?? '')
+            || TerminologyResolver::siteLocale($previous->getDefaultLanguage()) !== TerminologyResolver::siteLocale($site->getDefaultLanguage())
+            || TerminologyRepository::glossaryIds($previousConfiguration['autotranslateGlobalGlossaries'] ?? null)
+                !== TerminologyRepository::glossaryIds($configuration['autotranslateGlobalGlossaries'] ?? null));
+        $previousLanguages = array_column($previousConfiguration['languages'] ?? [], null, 'languageId');
+        $nativeLanguages = [];
+        foreach ($configuration['languages'] ?? [] as $language) {
+            $languageId = (int)$language['languageId'];
+            if ($languageId === 0 || empty($language['enabled'])) {
+                continue;
+            }
+            $full = $this->hasFullGlossarySelection($language);
+            if ($full) {
+                $this->assertGlossaryLimit($language, '', $root);
+            }
+            $target = $language['deeplTargetLang'] ?? '';
+            if ($source === '' || $target === '') {
+                continue;
+            }
+            if ($native) {
+                $oldLanguage = $previousLanguages[$languageId] ?? [];
+                $prepare = $prepareAll || empty($oldLanguage['enabled']) || ($oldLanguage['deeplTargetLang'] ?? '') !== $target
+                    || TerminologyResolver::siteLocale($previous->getLanguageById($languageId)) !== TerminologyResolver::siteLocale($site->getLanguageById($languageId));
+                if ($prepare || $full) {
+                    $nativeLanguages[] = [$language, $prepare];
+                }
+            } elseif ($full && $mode === GlossaryMode::WEBVISION && $apiKey !== '') {
+                $provider = TranslationProviderFactory::create($apiKey);
+                try {
+                    $glossary = GeneralUtility::makeInstance(GlossaryService::class)
+                        ->getGlossaryForProvider($source, $target, $root, $provider);
+                } catch (\DeepL\DeepLException $error) {
+                    throw new \RuntimeException('DeepL could not verify the linked WebVision glossary. Check the connection and try again.', 0, $error);
+                }
+                $this->assertGlossaryLimit($language, $glossary->glossaryId ?? '', $root);
+            }
+        }
+        if ($nativeLanguages === []) {
+            return;
+        }
+        $prepared = [];
+        foreach (array_unique(array_merge([$root], $this->repository->scopePages())) as $pageId) {
+            if ($pageId !== $root && !$this->belongsToSite($pageId, $site)) {
+                continue;
+            }
+            $layers = $this->layers($site, $pageId);
+            foreach ($nativeLanguages as [$language, $prepare]) {
+                $target = $language['deeplTargetLang'];
+                $entries = $this->merge($site, $layers, (int)$language['languageId'], $source, $target);
+                if ($entries === []) {
+                    continue;
+                }
+                $terms = $this->terminology($source, $target, $entries);
+                $key = $this->deepL->contextFingerprint($apiKey, $terms);
+                if ($prepare && $apiKey !== '' && !isset($prepared[$key])) {
+                    $prepared[$key] = $this->deepL->prepare($apiKey, $terms, function (?string $id) use ($language, $pageId): void {
+                        $this->assertGlossaryLimit($language, $id, $pageId);
+                    });
+                }
+                $id = $prepared[$key] ?? $this->deepL->boundId($apiKey, $terms);
+                $this->assertGlossaryLimit($language, $id !== '' ? $id : null, $pageId);
+            }
+        }
+    }
+
+    private function hasFullGlossarySelection(array $language): bool
+    {
+        return count(DeepLTerminologyStore::selectedIds($language[DeepLTerminologyStore::SITE_LANGUAGE_FIELD] ?? null))
+            >= DeepLTerminologyStore::MAX_TRANSLATION_GLOSSARIES;
+    }
+
+    private function assertBindingGlossaryLimits(array $plan, string $apiKey, Terminology $terms, array $pair, ?string $id): void
+    {
+        foreach ($plan['activeContexts'] as $context) {
+            if ($context['apiKey'] === $apiKey && $this->hasFullGlossarySelection($context['language'])
+                && $this->deepL->bindingWillApply($apiKey, $context['terms'], $terms, $pair)) {
+                $this->assertGlossaryLimit($context['language'], $id, $context['pageId']);
+            }
+        }
+    }
+
+    private function assertGlossaryLimit(array $language, ?string $additionalId, int $pageId): void
+    {
+        $selected = DeepLTerminologyStore::selectedIds($language[DeepLTerminologyStore::SITE_LANGUAGE_FIELD] ?? null);
+        try {
+            if ($additionalId === null) {
+                DeepLTerminologyStore::assertTranslationLimit(count($selected) + 1);
+            } else {
+                DeepLTerminologyStore::translationIds($selected, $additionalId);
+            }
+        } catch (\RuntimeException $error) {
+            throw new \RuntimeException(sprintf('Page %d, language %d. %s', $pageId, $language['languageId'], $error->getMessage()), 0, $error);
         }
     }
 
@@ -644,13 +921,16 @@ final class ManagedGlossaryService
             } catch (SiteNotFoundException $error) {
                 continue;
             }
+            $configuration = $site->getConfiguration();
+            if (self::mode($configuration) !== GlossaryMode::NATIVE) {
+                continue;
+            }
             $layers = $this->layers($site, $pageId, [$glossaryId => $terms]);
             $inScope = (bool)array_filter($layers, static fn (array $layer): bool => array_key_exists($glossaryId, $layer));
             if (!$inScope && !$trackActive) {
                 continue;
             }
             $matchesPage = false;
-            $configuration = $site->getConfiguration();
             $source = $site->getDefaultLanguage()->toArray()['deeplSourceLang'] ?? null;
             foreach ($configuration['languages'] ?? [] as $language) {
                 $target = $language['deeplTargetLang'] ?? '';
@@ -684,6 +964,8 @@ final class ManagedGlossaryService
                     $activeContexts[$contextKey] = [
                         'apiKey' => $apiKey,
                         'terms' => $terminology,
+                        'pageId' => $pageId,
+                        'language' => $language,
                         'glossaries' => array_values(array_unique(array_column($entries, 'glossary'))),
                     ];
                     $active[$this->deepL->contextFingerprint($apiKey, $terminology)] = [$apiKey, $terminology];
@@ -734,11 +1016,11 @@ final class ManagedGlossaryService
     }
 
     /** @return list<array<int, array>> */
-    private function layers(Site $site, int $pageId, array $pending = [], array $placement = []): array
+    private function layers(Site $site, int $pageId, array $pending = [], array $placement = [], array $pageReferences = [], ?array $rootline = null, ?callable $ownsGlossary = null): array
     {
         $parents = [];
         $root = $site->getRootPageId();
-        $rootline = GeneralUtility::makeInstance(RootlineUtility::class, $pageId)->get();
+        $rootline ??= GeneralUtility::makeInstance(RootlineUtility::class, $pageId)->get();
         // Keying by UID makes the traversal independent of the array keys used by TYPO3.
         $rootline = array_column($rootline, null, 'uid');
         while (isset($rootline[$pageId])) {
@@ -755,11 +1037,10 @@ final class ManagedGlossaryService
         $references = $this->repository->references($parents);
         $globalIds = TerminologyRepository::glossaryIds($site->getConfiguration()['autotranslateGlobalGlossaries'] ?? null);
         $ids = $globalIds;
-        foreach ($references as &$value) {
-            $value = TerminologyRepository::glossaryIds($value);
-            $ids = array_merge($ids, $value);
+        foreach ($parents as $ancestor) {
+            $references[$ancestor] = $pageReferences[$ancestor] ?? TerminologyRepository::glossaryIds($references[$ancestor] ?? null);
+            $ids = array_merge($ids, $references[$ancestor]);
         }
-        unset($value);
 
         $glossaries = $this->repository->glossaries($parents, array_values(array_unique($ids)));
         if ($placement !== []) {
@@ -790,15 +1071,22 @@ final class ManagedGlossaryService
             foreach ($local[$ancestor] ?? [] as $glossary) {
                 $this->addTerms($layer, $glossary, $pending);
             }
-            foreach ($references[$ancestor] ?? [] as $uid) {
-                $glossary = $glossaries[$uid] ?? null;
-                if ($glossary !== null && (!empty($glossary['is_global']) || $this->belongsToSite((int)$glossary['pid'], $site))) {
-                    $this->addTerms($layer, $glossary, $pending);
-                }
-            }
-            $layers[] = $layer;
+            $layers[] = array_replace($layer, $this->referencedLayer($site, $references[$ancestor], $glossaries, $pending, $ownsGlossary));
         }
         return $layers;
+    }
+
+    private function referencedLayer(Site $site, array $ids, array $glossaries, array $pending = [], ?callable $ownsGlossary = null): array
+    {
+        $layer = [];
+        foreach ($ids as $uid) {
+            $glossary = $glossaries[$uid] ?? null;
+            if ($glossary !== null && (!empty($glossary['is_global'])
+                || ($ownsGlossary ?? [$this, 'belongsToSite'])((int)$glossary['pid'], $site))) {
+                $this->addTerms($layer, $glossary, $pending);
+            }
+        }
+        return $layer;
     }
 
     private function addTerms(array &$layer, array $glossary, array $pending): void
@@ -813,9 +1101,35 @@ final class ManagedGlossaryService
 
     private function belongsToSite(int $pageId, Site $site): bool
     {
+        if ($pageId <= 0) {
+            return false;
+        }
         try {
-            return $this->siteFinder->getSiteByPageId($pageId)->getRootPageId() === $site->getRootPageId();
+            $currentRoot = $this->siteFinder->getSiteByPageId($pageId)->getRootPageId();
         } catch (SiteNotFoundException $error) {
+            $currentRoot = 0;
+        }
+        $root = $site->getRootPageId();
+        if ($currentRoot === $root) {
+            return true;
+        }
+        try {
+            $this->siteFinder->getSiteByRootPageId($root);
+            return false;
+        } catch (SiteNotFoundException $error) {
+            // While configuring a new site, its root is not yet registered with SiteFinder.
+            try {
+                foreach (GeneralUtility::makeInstance(RootlineUtility::class, $pageId)->get() as $ancestor) {
+                    if ((int)$ancestor['uid'] === $root) {
+                        return true;
+                    }
+                    if ((int)$ancestor['uid'] === $currentRoot) {
+                        break;
+                    }
+                }
+            } catch (PageNotFoundException $error) {
+                return false;
+            }
             return false;
         }
     }

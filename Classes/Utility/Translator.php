@@ -2070,14 +2070,7 @@ class Translator implements LoggerAwareInterface
     private function scopeDeepLGlossaries(
         DeepLTranslationProvider $provider, array $ids, ?string $source, string $target
     ): TranslationProviderInterface {
-        $ids = array_unique($ids);
-        $limit = DeepLTerminologyStore::MAX_TRANSLATION_GLOSSARIES;
-        if (count($ids) > $limit) {
-            throw new \RuntimeException(sprintf(
-                'DeepL supports up to %d glossaries per translation. This translation would use %d. Reduce the selection in Site Configuration.',
-                $limit, count($ids)
-            ));
-        }
+        $ids = DeepLTerminologyStore::translationIds($ids);
         if ($source === null || trim($source) === '') {
             throw new \RuntimeException('Configure an explicit source language in Site Configuration to use the selected DeepL glossaries.');
         }

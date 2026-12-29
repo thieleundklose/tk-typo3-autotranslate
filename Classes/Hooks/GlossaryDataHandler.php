@@ -13,6 +13,29 @@ use TYPO3\CMS\Core\Utility\GeneralUtility;
 final class GlossaryDataHandler
 {
     /** @param int|string $id */
+    public function processDatamap_postProcessFieldArray(string $status, string $table, $id, array &$fields, DataHandler $handler): void
+    {
+        $field = TerminologyRepository::PAGE_RELATION;
+        if ($table !== 'pages' || !isset($fields[$field]) || (int)$handler->BE_USER->workspace !== 0) {
+            return;
+        }
+        $newPage = $status === 'new';
+        $current = $newPage ? [] : (BackendUtility::getRecord($table, $id, '*', '', false) ?? []);
+        $ids = TerminologyRepository::glossaryIds($fields[$field]);
+        if ((int)($fields['sys_language_uid'] ?? $current['sys_language_uid'] ?? 0) > 0
+            || $ids === TerminologyRepository::glossaryIds($current[$field] ?? null)) {
+            return;
+        }
+        $pageId = $newPage ? (int)($fields['pid'] ?? 0) : (int)$id;
+        try {
+            GeneralUtility::makeInstance(ManagedGlossaryService::class)->preparePageGlossaryChange($pageId, $ids, $newPage);
+        } catch (\RuntimeException | \JsonException $error) {
+            unset($fields[$field]);
+            $handler->log($table, $newPage ? 0 : $pageId, 2, null, 1, $error->getMessage());
+        }
+    }
+
+    /** @param int|string $id */
     public function processDatamap_preProcessFieldArray(array &$fields, string $table, $id, DataHandler $handler): void
     {
         if ($table !== TerminologyRepository::GLOSSARY) {
@@ -40,31 +63,42 @@ final class GlossaryDataHandler
         }
     }
 
-    public function processCmdmap_beforeStart(DataHandler $handler): void
+    /** @param int|string $id */
+    public function processCmdmap(string $command, string $table, $id, $value, bool &$processed, DataHandler $handler): void
     {
-        $table = TerminologyRepository::GLOSSARY;
-        foreach ($handler->cmdmap[$table] ?? [] as $id => $commands) {
-            if (!is_array($commands) || (!isset($commands['move']) && !isset($commands['undelete']))) {
-                continue;
+        if (!$processed && $table === 'pages' && $command === 'move' && (int)$handler->BE_USER->workspace === 0) {
+            $page = BackendUtility::getRecord($table, $id);
+            if ($page === null || (int)$page['sys_language_uid'] > 0) {
+                return;
             }
-            $current = BackendUtility::getRecord($table, $id, '*', '', false);
-            if ($current === null || empty($current['published_terms']) || $current['published_terms'] === '[]') {
-                continue;
+            $destination = (int)(is_array($value) ? ($value['target'] ?? 0) : $value);
+            $destination = $destination < 0 ? $handler->getPID($table, -$destination) : $destination;
+            if ($destination === false) {
+                return;
             }
-            if (isset($commands['move'])) {
-                $target = $commands['move'];
-                $destination = (int)(is_array($target) ? ($target['target'] ?? 0) : $target);
-                $destination = $destination < 0 ? $handler->getPID($table, -$destination) : $destination;
-                if ($destination === false) {
-                    unset($handler->cmdmap[$table][$id]['move']);
-                } elseif (!$this->allowChange($handler, $current, ['pid' => (int)$destination] + $current)) {
-                    unset($handler->cmdmap[$table][$id]['move']);
-                }
+            try {
+                GeneralUtility::makeInstance(ManagedGlossaryService::class)->preparePageMove((int)$id, (int)$destination);
+            } catch (\RuntimeException | \JsonException $error) {
+                $handler->log($table, (int)$id, 2, null, 1, $error->getMessage());
+                $processed = true;
             }
-            if (isset($commands['undelete']) && !$this->allowChange($handler, $current, ['deleted' => 0] + $current)) {
-                unset($handler->cmdmap[$table][$id]['undelete']);
-            }
+            return;
         }
+        if ($processed || $table !== TerminologyRepository::GLOSSARY || !in_array($command, ['move', 'undelete'], true)) {
+            return;
+        }
+        $current = BackendUtility::getRecord($table, $id, '*', '', false);
+        if ($current === null || empty($current['published_terms']) || $current['published_terms'] === '[]') {
+            return;
+        }
+        // Each command sees the earlier moves and restorations already committed by DataHandler.
+        if ($command === 'undelete') {
+            $processed = !$this->allowChange($handler, $current, ['deleted' => 0] + $current);
+            return;
+        }
+        $destination = (int)(is_array($value) ? ($value['target'] ?? 0) : $value);
+        $destination = $destination < 0 ? $handler->getPID($table, -$destination) : $destination;
+        $processed = $destination === false || !$this->allowChange($handler, $current, ['pid' => (int)$destination] + $current);
     }
 
     /** @param int|string $id */

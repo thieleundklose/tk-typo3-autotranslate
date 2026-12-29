@@ -65,6 +65,42 @@ final class DeepLTerminologyStore
         return null;
     }
 
+    public function bindingWillApply(string $apiKey, Terminology $current, Terminology $incoming, array $newPair): bool
+    {
+        $fingerprint = $this->fingerprint($apiKey, $incoming, $newPair['target_lang']);
+        $exact = $this->contextFingerprint($apiKey, $current);
+        if ($exact === $fingerprint) {
+            return true;
+        }
+        if ($this->fingerprint($apiKey, $current) !== $fingerprint) {
+            return false;
+        }
+        // A base binding is used only if there is no regional binding left to override it.
+        return $exact === $this->contextFingerprint($apiKey, $incoming)
+            || $this->pool->getConnectionForTable(self::TABLE)->count('*', self::TABLE, ['fingerprint' => $exact]) === 0;
+    }
+
+    /** Backfill only bindings whose expected terms can be recovered from a published context. */
+    public function rememberLegacyBindings(string $id, array $active): void
+    {
+        $connection = $this->pool->getConnectionForTable(self::TABLE);
+        foreach ($active as [$apiKey, $terms]) {
+            foreach ($this->translationPairs($terms->sourceLanguage, $terms->targetLanguage) as $pair) {
+                $criteria = ['fingerprint' => $this->fingerprint($apiKey, $terms, $pair['target_lang'])];
+                $binding = $connection->select(['remote_id', 'source_lang', 'target_lang', 'dictionary_checksum'], self::TABLE, $criteria)
+                    ->fetchAssociative();
+                if ($binding === false || $binding['remote_id'] !== $id || $binding['dictionary_checksum'] !== '') {
+                    continue;
+                }
+                $connection->update(self::TABLE, [
+                    'source_lang' => $binding['source_lang'] ?: $pair['source_lang'],
+                    'target_lang' => $binding['target_lang'] ?: $pair['target_lang'],
+                    'dictionary_checksum' => $this->dictionaryChecksum($terms),
+                ], $criteria + ['remote_id' => $id, 'dictionary_checksum' => '']);
+            }
+        }
+    }
+
     public function inventory(string $apiKey): array
     {
         return array_column($this->request($apiKey, 'GET')['glossaries'] ?? [], null, 'glossary_id');
@@ -81,6 +117,26 @@ final class DeepLTerminologyStore
             }
         }
         return array_values(array_unique($ids));
+    }
+
+    public static function translationIds(array $selected, ?string $additional = null): array
+    {
+        if ($additional !== null && $additional !== '') {
+            $selected[] = $additional;
+        }
+        $ids = self::selectedIds($selected);
+        self::assertTranslationLimit(count($ids));
+        return $ids;
+    }
+
+    public static function assertTranslationLimit(int $count): void
+    {
+        if ($count > self::MAX_TRANSLATION_GLOSSARIES) {
+            throw new \RuntimeException(sprintf(
+                'DeepL supports up to %d glossaries per translation. This translation would use %d. Reduce the selection in Site Configuration.',
+                self::MAX_TRANSLATION_GLOSSARIES, $count
+            ));
+        }
     }
 
     public function glossariesForPair(string $apiKey, string $source, string $target): array
@@ -192,7 +248,6 @@ final class DeepLTerminologyStore
             'target' => $terms->targetLanguage,
             'pair' => $pair,
             'entries' => $terms->entries,
-            'dictionaryChanged' => !$comparison['matches'],
         ];
         $blocked = $this->replacementBlock($id);
         if ($blocked !== '') {
@@ -204,7 +259,7 @@ final class DeepLTerminologyStore
     }
 
     /** Caller holds the publication lock. A retry never deletes a remote glossary. */
-    public function resumeReplacement(string $apiKey, int $glossaryId, array $combinations): string
+    public function resumeReplacement(string $apiKey, int $glossaryId, array $combinations, ?callable $checkBinding = null): string
     {
         $replacement = $this->replacementAfterDeletion($apiKey, $glossaryId);
         if (!empty($replacement['restoring'])) {
@@ -229,14 +284,14 @@ final class DeepLTerminologyStore
             // The first dictionary is the one the administrator selected for replacement.
             $replacement['dictionaries'][0] = $this->payload($candidate, $pair);
             $replacement['entries'] = $candidate->entries;
-            $original = $this->dictionary(['dictionaries' => $replacement['original'] ?? []], $pair);
-            $replacement['dictionaryChanged'] = $original === null
-                || $this->entryMap($original['entries']) !== $this->entryMap($this->tsv($candidate));
             unset($replacement['creationRejected']);
             $this->saveReplacement($apiKey, $glossaryId, $replacement);
             $terms = $candidate;
         }
-        $this->completeReplacement($apiKey, $glossaryId, $replacement, $terms);
+        $checkId = $checkBinding === null ? null : static function (?string $id) use ($checkBinding, $terms, $pair): void {
+            $checkBinding($terms, $pair, $id);
+        };
+        $this->completeReplacement($apiKey, $glossaryId, $replacement, $terms, $checkId);
         return $this->contextFingerprint($apiKey, $terms);
     }
 
@@ -253,7 +308,6 @@ final class DeepLTerminologyStore
             // Keep the new operation name across retries, including a lost response after creation.
             $replacement['name'] = 'AutoTranslate restored ' . bin2hex(random_bytes(16));
             $replacement['dictionaries'] = $replacement['original'];
-            $replacement['dictionaryChanged'] = false;
             $replacement['restoring'] = true;
             unset($replacement['creationRejected']);
             $this->saveReplacement($apiKey, $glossaryId, $replacement);
@@ -308,11 +362,14 @@ final class DeepLTerminologyStore
         return $matches[0] ?? null;
     }
 
-    private function completeReplacement(string $apiKey, int $glossaryId, array $replacement, ?Terminology $terms): void
+    private function completeReplacement(string $apiKey, int $glossaryId, array $replacement, ?Terminology $terms, ?callable $checkId = null): void
     {
         $name = $replacement['name'];
         $dictionaries = $replacement['dictionaries'];
         $glossary = $this->findReplacement($apiKey, $name);
+        if ($checkId !== null) {
+            $checkId($glossary['glossary_id'] ?? null);
+        }
         if ($glossary === null) {
             try {
                 $glossary = $this->request($apiKey, 'POST', '', ['name' => $name, 'dictionaries' => $dictionaries]);
@@ -339,9 +396,8 @@ final class DeepLTerminologyStore
         $connection = $this->pool->getConnectionForTable(self::TABLE);
         $connection->transactional(function () use ($connection, $previousId, $replacement, $apiKey, $terms, $id): void {
             $pair = $terms === null ? [] : ($replacement['pair'] ?? $this->pair($terms));
-            if ($terms !== null && $replacement['dictionaryChanged']) {
-                $connection->delete(self::TABLE, ['remote_id' => $previousId] + array_map('strtolower', $pair));
-                $connection->delete(self::TABLE, ['remote_id' => $previousId, 'source_lang' => '', 'target_lang' => '']);
+            if ($terms !== null) {
+                $this->removeStaleBindings($previousId, $pair, $terms);
             }
             $connection->update(self::TABLE, ['remote_id' => $id], ['remote_id' => $previousId]);
             if ($terms !== null) {
@@ -350,7 +406,8 @@ final class DeepLTerminologyStore
         });
     }
 
-    public function prepare(string $apiKey, Terminology $terms): void
+    /** The optional check receives the glossary ID (null when new) and the dictionary's language pair. */
+    public function prepare(string $apiKey, Terminology $terms, ?callable $checkId = null): string
     {
         $name = 'AutoTranslate ' . $this->fingerprint($apiKey, $terms);
         $stored = $this->boundId($apiKey, $terms);
@@ -359,8 +416,11 @@ final class DeepLTerminologyStore
             if ($remote !== []) {
                 $comparison = $this->compare($apiKey, $remote, $terms);
                 if ($comparison['matches']) {
+                    if ($checkId !== null) {
+                        $checkId($stored, $comparison['pair']);
+                    }
                     $this->bind($apiKey, $terms, $stored, $comparison['pair']);
-                    return;
+                    return $stored;
                 }
                 throw new \RuntimeException('The linked DeepL dictionary differs from AutoTranslate. Compare and synchronize it in the Glossaries module.');
             }
@@ -382,7 +442,13 @@ final class DeepLTerminologyStore
                 throw new \RuntimeException('The DeepL dictionary differs from this publication. Compare and synchronize it in the Glossaries module.');
             }
             $pair = $comparison['pair'];
+            if ($checkId !== null) {
+                $checkId($glossary['glossary_id'], $pair);
+            }
         } else {
+            if ($checkId !== null) {
+                $checkId(null, $pair);
+            }
             $glossary = $this->request($apiKey, 'POST', '', [
                 'name' => $name,
                 'dictionaries' => [$this->payload($terms)],
@@ -393,7 +459,9 @@ final class DeepLTerminologyStore
                 throw new \RuntimeException('DeepL has not confirmed the expected AutoTranslate glossary dictionary.');
             }
         }
-        $this->bind($apiKey, $terms, $glossary['glossary_id'] ?? '', $pair);
+        $id = $glossary['glossary_id'] ?? '';
+        $this->bind($apiKey, $terms, $id, $pair);
+        return $id;
     }
 
     public function compare(string $apiKey, array $glossary, Terminology $terms): array
@@ -451,11 +519,11 @@ final class DeepLTerminologyStore
     }
 
     /** @param list<array{string, Terminology}> $active */
-    public function synchronizationBlock(string $apiKey, string $id, Terminology $terms, array $active, array $comparison): string
+    public function synchronizationBlock(string $id, Terminology $terms, array $active, array $comparison): string
     {
         if (!$comparison['matches']) {
             $pair = $comparison['pair'];
-            $fingerprint = $this->fingerprint($apiKey, $terms, $pair['target_lang']);
+            $checksum = $this->dictionaryChecksum($terms);
             foreach ($active as [$otherKey, $otherTerms]) {
                 if (!in_array(array_map('strtolower', $pair), $this->translationPairs($otherTerms->sourceLanguage, $otherTerms->targetLanguage), true)) {
                     continue;
@@ -463,7 +531,7 @@ final class DeepLTerminologyStore
                 $binding = $this->boundDictionary($otherKey, $otherTerms);
                 if (($binding['remote_id'] ?? '') === $id
                     && $this->pairKey($binding) === $this->pairKey($pair)
-                    && $this->fingerprint($otherKey, $otherTerms, $pair['target_lang']) !== $fingerprint
+                    && $this->dictionaryChecksum($otherTerms) !== $checksum
                 ) {
                     return 'Another AutoTranslate page context needs a different dictionary for this language pair. Choose a different glossary.';
                 }
@@ -511,14 +579,23 @@ final class DeepLTerminologyStore
 
         // A previous PUT may already have changed the entries before its response was lost.
         $connection = $this->pool->getConnectionForTable(self::TABLE);
-        $connection->transactional(function () use ($connection, $apiKey, $terms, $id, $glossary, $comparison, $pair): void {
-            $connection->delete(self::TABLE, ['remote_id' => $id] + array_map('strtolower', $pair));
-            if ($comparison['exists'] && count($glossary['dictionaries']) === 1) {
-                // Older bindings without language codes represented a single dictionary.
-                $connection->delete(self::TABLE, ['remote_id' => $id, 'source_lang' => '', 'target_lang' => '']);
-            }
+        $connection->transactional(function () use ($apiKey, $terms, $id, $pair): void {
+            $this->removeStaleBindings($id, $pair, $terms);
             $this->bind($apiKey, $terms, $id, $pair);
         });
+    }
+
+    private function removeStaleBindings(string $id, array $pair, Terminology $terms): void
+    {
+        $criteria = ['remote_id' => $id] + array_map('strtolower', $pair);
+        $query = $this->pool->getQueryBuilderForTable(self::TABLE);
+        $query->delete(self::TABLE);
+        foreach ($criteria as $field => $value) {
+            $query->andWhere($query->expr()->eq($field, $query->createNamedParameter($value)));
+        }
+        $query->andWhere($query->expr()->neq('dictionary_checksum', $query->createNamedParameter($this->dictionaryChecksum($terms))));
+        $query->andWhere($query->expr()->neq('dictionary_checksum', $query->createNamedParameter('')));
+        $query->executeStatement();
     }
 
     private function assertCompatibleComparison(array $comparison): void
@@ -535,7 +612,7 @@ final class DeepLTerminologyStore
         }
         $connection = $this->pool->getConnectionForTable(self::TABLE);
         $criteria = ['fingerprint' => $this->fingerprint($apiKey, $terms, $pair['target_lang'])];
-        $data = ['remote_id' => $id] + array_map('strtolower', $pair);
+        $data = ['remote_id' => $id, 'dictionary_checksum' => $this->dictionaryChecksum($terms)] + array_map('strtolower', $pair);
         if ($connection->count('*', self::TABLE, $criteria) === 0) {
             $connection->insert(self::TABLE, $criteria + $data);
         } else {
@@ -596,6 +673,11 @@ final class DeepLTerminologyStore
         }
         ksort($entries, SORT_STRING);
         return $entries;
+    }
+
+    private function dictionaryChecksum(Terminology $terms): string
+    {
+        return hash('sha256', serialize($this->entryMap($this->tsv($terms))));
     }
 
     public function contextFingerprint(string $apiKey, Terminology $terms): string

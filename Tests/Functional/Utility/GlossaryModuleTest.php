@@ -252,7 +252,7 @@ final class GlossaryModuleTest extends FunctionalTestCase
         GeneralUtility::makeInstance($siteWriter)->write('webvision-integration', [
             'rootPageId' => 1, 'base' => 'https://example.test/',
             'deeplAuthKey' => 'example:fx',
-            'autotranslateUseDeeplGlossary' => true,
+            'autotranslateGlossaryMode' => GlossaryMode::NATIVE,
             'autotranslateGlobalGlossaries' => '29',
             'languages' => [
                 ['title' => 'German', 'languageId' => 0, 'enabled' => true, 'base' => '/', 'locale' => 'de_DE.UTF-8', 'deeplSourceLang' => 'DE'],
@@ -311,7 +311,7 @@ final class GlossaryModuleTest extends FunctionalTestCase
             GeneralUtility::getContainer()->set(DeepLTerminologyStore::class, $store);
         }
         $html = $this->backendAction([]);
-        self::assertStringContainsString('Site glossary mode · DeepL Translate (Glossary)', $html);
+        self::assertStringContainsString('Site glossary mode · AutoTranslate', $html);
         self::assertStringNotContainsString('value="import"', $html);
         self::assertStringNotContainsString('id="glossary-language"', $html);
         $html = $this->backendAction([], ['glossaryView' => 'effective']);
@@ -768,7 +768,16 @@ final class GlossaryModuleTest extends FunctionalTestCase
         $this->createEditorFixture();
         $pool = $this->getConnectionPool();
         $requests = $this->createMock(RequestFactory::class);
-        $requests->expects(self::never())->method('request');
+        $requests->method('request')->willReturnCallback(static function (string $uri, string $method): Response {
+            self::assertSame('GET', $method);
+            $id = str_contains($uri, '/glossaries/inherited') ? 'inherited' : 'combined';
+            $dictionary = ['source_lang' => 'de', 'target_lang' => 'en'];
+            if (str_contains($uri, '/entries?')) {
+                $entries = $id === 'combined' ? "Begriff\tPublished\n" : '';
+                $dictionary += ['entries_format' => 'tsv', 'entries' => $entries . "Private inherited term\tPublished"];
+            }
+            return new Response(200, [], json_encode(['glossary_id' => $id, 'name' => $id, 'dictionaries' => [$dictionary]], JSON_THROW_ON_ERROR));
+        });
         $store = new DeepLTerminologyStore($pool, $requests);
         GeneralUtility::getContainer()->set(DeepLTerminologyStore::class, $store);
         $table = TerminologyRepository::GLOSSARY;
