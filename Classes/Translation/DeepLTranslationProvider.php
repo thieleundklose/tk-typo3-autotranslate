@@ -7,16 +7,20 @@ namespace ThieleUndKlose\Autotranslate\Translation;
 use DeepL\TextResult;
 use DeepL\TranslateTextOptions;
 use DeepL\Translator;
+use ThieleUndKlose\Autotranslate\Service\DeepLTerminologyStore;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
 
-final class DeepLTranslationProvider implements GlossaryTranslationProviderInterface
+final class DeepLTranslationProvider implements GlossaryTranslationProviderInterface, TerminologyTranslationProviderInterface
 {
     private Translator $client;
     private ?string $glossaryId;
+    private ?string $apiKey;
 
-    public function __construct(Translator $client, ?string $glossaryId = null)
+    public function __construct(Translator $client, ?string $glossaryId = null, ?string $apiKey = null)
     {
         $this->client = $client;
         $this->glossaryId = $glossaryId;
+        $this->apiKey = $apiKey;
     }
 
     public function translate(array $texts, ?string $sourceLanguage, string $targetLanguage, bool $html = false): array
@@ -46,7 +50,7 @@ final class DeepLTranslationProvider implements GlossaryTranslationProviderInter
 
     public function getCacheIdentifier(): string
     {
-        return 'deepl';
+        return 'deepl:' . hash('sha256', (string)$this->apiKey) . ':' . (string)$this->glossaryId;
     }
 
     public function getGlossaryIds(): array
@@ -59,6 +63,18 @@ final class DeepLTranslationProvider implements GlossaryTranslationProviderInter
 
     public function withGlossary(string $glossaryId): TranslationProviderInterface
     {
-        return new self($this->client, $glossaryId);
+        return new self($this->client, $glossaryId, $this->apiKey);
+    }
+
+    public function prepareTerminology(Terminology $terminology): void
+    {
+        GeneralUtility::makeInstance(DeepLTerminologyStore::class)->prepare((string)$this->apiKey, $terminology);
+    }
+
+    public function withTerminology(Terminology $terminology): TranslationProviderInterface
+    {
+        return $this->withGlossary(
+            GeneralUtility::makeInstance(DeepLTerminologyStore::class)->getId((string)$this->apiKey, $terminology)
+        );
     }
 }

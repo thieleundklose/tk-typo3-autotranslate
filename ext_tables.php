@@ -11,6 +11,21 @@ if ($versionInformation->getMajorVersion() < 12) {
     ExtensionManagementUtility::allowTableOnStandardPages(
         'tx_autotranslate_batch_item',
     );
+    ExtensionManagementUtility::allowTableOnStandardPages('tx_autotranslate_glossary');
+    ExtensionManagementUtility::allowTableOnStandardPages('tx_autotranslate_glossary_entry');
+
+    \TYPO3\CMS\Extbase\Utility\ExtensionUtility::registerModule(
+        'autotranslate',
+        'web',
+        'glossary',
+        '',
+        [\ThieleUndKlose\Autotranslate\Controller\GlossaryController::class => 'index'],
+        [
+            'access' => 'user',
+            'icon' => 'EXT:autotranslate/Resources/Public/Icons/Backend.png',
+            'labels' => 'LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf',
+        ]
+    );
 
     \TYPO3\CMS\Extbase\Utility\ExtensionUtility::registerModule(
         'autotranslate',

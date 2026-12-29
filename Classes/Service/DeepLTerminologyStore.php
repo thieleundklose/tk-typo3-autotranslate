@@ -1,0 +1,677 @@
+<?php
+
+declare(strict_types=1);
+
+namespace ThieleUndKlose\Autotranslate\Service;
+
+use ThieleUndKlose\Autotranslate\Translation\DeepLTranslationProvider;
+use ThieleUndKlose\Autotranslate\Translation\Terminology;
+use ThieleUndKlose\Autotranslate\Translation\TerminologyResolver;
+use ThieleUndKlose\Autotranslate\Utility\DeeplApiHelper;
+use TYPO3\CMS\Core\Database\ConnectionPool;
+use TYPO3\CMS\Core\Http\RequestFactory;
+use TYPO3\CMS\Core\Registry;
+use TYPO3\CMS\Core\Site\SiteFinder;
+use TYPO3\CMS\Core\Utility\ExtensionManagementUtility;
+use TYPO3\CMS\Core\Utility\GeneralUtility;
+
+final class DeepLTerminologyStore
+{
+    public const SITE_LANGUAGE_FIELD = 'autotranslateDeepLGlossaryIds';
+    public const MAX_TRANSLATION_GLOSSARIES = 5;
+
+    private const TABLE = 'tx_autotranslate_glossary_resource';
+    private const REPLACEMENTS = 'autotranslate.deeplGlossaryReplacement';
+
+    private ConnectionPool $pool;
+    private RequestFactory $requests;
+
+    public function __construct(ConnectionPool $pool, RequestFactory $requests)
+    {
+        $this->pool = $pool;
+        $this->requests = $requests;
+    }
+
+    public function getId(string $apiKey, Terminology $terms): string
+    {
+        $id = $this->boundId($apiKey, $terms);
+        if ($id === '') {
+            throw new \RuntimeException('Publish the AutoTranslate glossary for this branch and DeepL profile before translating.');
+        }
+        return $id;
+    }
+
+    public function boundId(string $apiKey, Terminology $terms): string
+    {
+        return $this->boundDictionary($apiKey, $terms)['remote_id'] ?? '';
+    }
+
+    public function boundDictionary(string $apiKey, Terminology $terms): ?array
+    {
+        $connection = $this->pool->getConnectionForTable(self::TABLE);
+        foreach ($this->translationPairs($terms->sourceLanguage, $terms->targetLanguage) as $pair) {
+            $binding = $connection->select(
+                ['remote_id', 'source_lang', 'target_lang'], self::TABLE,
+                ['fingerprint' => $this->fingerprint($apiKey, $terms, $pair['target_lang'])]
+            )->fetchAssociative();
+            if ($binding !== false && $binding['remote_id'] !== '') {
+                return [
+                    'remote_id' => $binding['remote_id'],
+                    'source_lang' => $binding['source_lang'] ?: $pair['source_lang'],
+                    'target_lang' => $binding['target_lang'] ?: $pair['target_lang'],
+                ];
+            }
+        }
+        return null;
+    }
+
+    public function inventory(string $apiKey): array
+    {
+        return array_column($this->request($apiKey, 'GET')['glossaries'] ?? [], null, 'glossary_id');
+    }
+
+    /** @param string|array|null $value */
+    public static function selectedIds($value): array
+    {
+        $values = is_array($value) ? $value : explode(',', (string)$value);
+        $ids = [];
+        foreach ($values as $entry) {
+            if (is_string($entry) && trim($entry) !== '') {
+                $ids[] = trim($entry);
+            }
+        }
+        return array_values(array_unique($ids));
+    }
+
+    public function glossariesForPair(string $apiKey, string $source, string $target): array
+    {
+        $pairs = $this->translationPairs($source, $target);
+        return array_filter($this->inventory($apiKey), fn (array $glossary): bool =>
+            $this->matchingDictionary($glossary, $pairs) !== null
+        );
+    }
+
+    public function dictionaryRevision(string $apiKey, string $id, string $source, string $target): string
+    {
+        $pairs = $this->translationPairs($source, $target);
+        $pair = $pairs[0];
+        if (count($pairs) > 1) {
+            $glossary = $this->glossary($apiKey, $id);
+            $match = $this->matchingDictionary($glossary ?? [], $pairs);
+            $pair = $match === null ? null : [
+                'source_lang' => $match['source_lang'],
+                'target_lang' => $match['target_lang'],
+            ];
+        }
+        $dictionary = null;
+        if ($pair !== null) {
+            $result = $this->request($apiKey, 'GET', '/' . rawurlencode($id) . '/entries?' . http_build_query($pair), null, true);
+            $dictionary = $this->dictionary($result, $pair);
+        }
+        if (!is_string($dictionary['entries'] ?? null) || ($dictionary['entries_format'] ?? '') !== 'tsv') {
+            throw new \RuntimeException(sprintf(
+                'DeepL glossary %s is unavailable for %s → %s. Check the glossary selection in Site Configuration.',
+                $id, $pairs[0]['source_lang'], $pairs[0]['target_lang']
+            ));
+        }
+        return hash('sha256', $dictionary['entries']);
+    }
+
+    private function translationPairs(string $source, string $target): array
+    {
+        $source = TerminologyResolver::baseLanguage($source);
+        $targets = array_unique([TerminologyResolver::language($target), TerminologyResolver::baseLanguage($target)]);
+        return array_map(static fn (string $language): array => ['source_lang' => $source, 'target_lang' => $language], $targets);
+    }
+
+    private function matchingDictionary(array $glossary, array $pairs): ?array
+    {
+        foreach ($pairs as $pair) {
+            $dictionary = $this->dictionary($glossary, $pair);
+            if ($dictionary !== null) {
+                return $dictionary;
+            }
+        }
+        return null;
+    }
+
+    public function glossary(string $apiKey, string $id): ?array
+    {
+        $glossary = $this->request($apiKey, 'GET', '/' . rawurlencode($id), null, true);
+        return ($glossary['glossary_id'] ?? '') === $id ? $glossary : null;
+    }
+
+    public function pendingReplacement(string $apiKey, int $glossaryId): ?array
+    {
+        return GeneralUtility::makeInstance(Registry::class)->get(self::REPLACEMENTS, $this->replacementKey($apiKey, $glossaryId));
+    }
+
+    /** Caller holds the publication lock. */
+    public function replaceWebVisionGlossary(string $apiKey, int $glossaryId, array $glossary, Terminology $terms, array $comparison): void
+    {
+        if ($this->pendingReplacement($apiKey, $glossaryId) !== null) {
+            throw new \RuntimeException('Finish the pending DeepL replacement first.');
+        }
+        if (empty($glossary['dictionaries']) || !is_array($glossary['dictionaries'])) {
+            throw new \RuntimeException('DeepL did not return the language pairs of the glossary to replace.');
+        }
+        $id = $glossary['glossary_id'];
+        $this->assertCompatibleComparison($comparison);
+        $pair = $comparison['pair'];
+        $payload = $this->payload($terms, $pair);
+        $original = [];
+        foreach ($glossary['dictionaries'] as $dictionary) {
+            $originalPair = [
+                'source_lang' => strtolower($dictionary['source_lang']),
+                'target_lang' => strtolower($dictionary['target_lang']),
+            ];
+            $entries = $this->dictionaryEntries($apiKey, $id, $originalPair);
+            $key = $this->pairKey($originalPair);
+            if (!isset($dictionary['entry_count']) || isset($original[$key])
+                || count($this->entryMap($entries)) !== (int)$dictionary['entry_count']
+            ) {
+                throw new \RuntimeException('DeepL did not return a complete backup of the glossary.');
+            }
+            $original[$key] = $originalPair + ['entries_format' => 'tsv', 'entries' => $entries];
+        }
+
+        $key = $this->pairKey($pair);
+        $selected = $original[$key] ?? null;
+        $remote = $selected === null ? [] : $this->entryMap($selected['entries']);
+        if (!hash_equals($comparison['fingerprint'], $this->comparisonFingerprint($apiKey, $terms, $glossary, $pair, $selected !== null, $remote))) {
+            throw new \RuntimeException('The DeepL dictionary changed while it was being backed up. Compare the entries again.');
+        }
+
+        $dictionaries = [$key => $payload] + $original;
+        $replacement = [
+            'previousId' => $id,
+            'name' => 'AutoTranslate replacement ' . bin2hex(random_bytes(16)),
+            'original' => array_values($original),
+            'dictionaries' => array_values($dictionaries),
+            'source' => $terms->sourceLanguage,
+            'target' => $terms->targetLanguage,
+            'pair' => $pair,
+            'entries' => $terms->entries,
+            'dictionaryChanged' => !$comparison['matches'],
+        ];
+        $blocked = $this->replacementBlock($id);
+        if ($blocked !== '') {
+            throw new \RuntimeException($blocked);
+        }
+        $this->saveReplacement($apiKey, $glossaryId, $replacement);
+        $this->request($apiKey, 'DELETE', '/' . rawurlencode($id), null, true);
+        $this->completeReplacement($apiKey, $glossaryId, $replacement, $terms);
+    }
+
+    /** Caller holds the publication lock. A retry never deletes a remote glossary. */
+    public function resumeReplacement(string $apiKey, int $glossaryId, array $combinations): string
+    {
+        $replacement = $this->replacementAfterDeletion($apiKey, $glossaryId);
+        if (!empty($replacement['restoring'])) {
+            throw new \RuntimeException('Finish restoring the original DeepL glossary first.');
+        }
+        $terms = new Terminology($replacement['source'], $replacement['target'], $replacement['entries']);
+        $pair = $replacement['pair'] ?? $this->pair($terms);
+        if (!empty($replacement['creationRejected'])) {
+            $candidates = [];
+            foreach ($combinations as $key => [$provider, $candidate, $profileKey]) {
+                if ($provider instanceof DeepLTranslationProvider
+                    && $profileKey === $apiKey && in_array(array_map('strtolower', $pair), $this->translationPairs($candidate->sourceLanguage, $candidate->targetLanguage), true)
+                ) {
+                    $candidates[$key] = $candidate;
+                }
+            }
+            $recorded = $this->contextFingerprint($apiKey, $terms);
+            $candidate = $candidates[$recorded] ?? (count($candidates) === 1 ? reset($candidates) : null);
+            if ($candidate === null) {
+                throw new \RuntimeException('The corrected draft must have one matching dictionary for the original language pair. You can also restore the original DeepL glossary.');
+            }
+            // The first dictionary is the one the administrator selected for replacement.
+            $replacement['dictionaries'][0] = $this->payload($candidate, $pair);
+            $replacement['entries'] = $candidate->entries;
+            $original = $this->dictionary(['dictionaries' => $replacement['original'] ?? []], $pair);
+            $replacement['dictionaryChanged'] = $original === null
+                || $this->entryMap($original['entries']) !== $this->entryMap($this->tsv($candidate));
+            unset($replacement['creationRejected']);
+            $this->saveReplacement($apiKey, $glossaryId, $replacement);
+            $terms = $candidate;
+        }
+        $this->completeReplacement($apiKey, $glossaryId, $replacement, $terms);
+        return $this->contextFingerprint($apiKey, $terms);
+    }
+
+    public function restoreReplacement(string $apiKey, int $glossaryId): void
+    {
+        $replacement = $this->replacementAfterDeletion($apiKey, $glossaryId);
+        if (empty($replacement['original'])) {
+            throw new \RuntimeException('No complete backup is available for this DeepL replacement.');
+        }
+        if (empty($replacement['restoring'])) {
+            if ($this->findReplacement($apiKey, $replacement['name']) !== null) {
+                throw new \RuntimeException('The replacement already exists at DeepL. Resume the replacement to verify it and finish.');
+            }
+            // Keep the new operation name across retries, including a lost response after creation.
+            $replacement['name'] = 'AutoTranslate restored ' . bin2hex(random_bytes(16));
+            $replacement['dictionaries'] = $replacement['original'];
+            $replacement['dictionaryChanged'] = false;
+            $replacement['restoring'] = true;
+            unset($replacement['creationRejected']);
+            $this->saveReplacement($apiKey, $glossaryId, $replacement);
+        }
+        $this->completeReplacement($apiKey, $glossaryId, $replacement, null);
+        $this->forgetReplacement($apiKey, $glossaryId);
+    }
+
+    private function replacementAfterDeletion(string $apiKey, int $glossaryId): array
+    {
+        $replacement = $this->pendingReplacement($apiKey, $glossaryId);
+        if ($replacement === null) {
+            throw new \RuntimeException('There is no pending DeepL replacement for this glossary.');
+        }
+        if ($this->request($apiKey, 'GET', '/' . rawurlencode($replacement['previousId']), null, true) !== []) {
+            $this->forgetReplacement($apiKey, $glossaryId);
+            throw new \RuntimeException('The original DeepL glossary still exists. Compare and confirm the replacement again.');
+        }
+        return $replacement;
+    }
+
+    private function saveReplacement(string $apiKey, int $glossaryId, array $replacement): void
+    {
+        // TYPO3 stores serialized registry values in a MEDIUMBLOB on MySQL and MariaDB.
+        if (strlen(serialize($replacement)) > 16777215) {
+            throw new \RuntimeException('The DeepL glossary backup exceeds the storage limit for replacement.');
+        }
+        GeneralUtility::makeInstance(Registry::class)->set(self::REPLACEMENTS, $this->replacementKey($apiKey, $glossaryId), $replacement);
+    }
+
+    private function pairKey(array $pair): string
+    {
+        return strtolower($pair['source_lang'] . ':' . $pair['target_lang']);
+    }
+
+    public function forgetReplacement(string $apiKey, int $glossaryId): void
+    {
+        GeneralUtility::makeInstance(Registry::class)->remove(self::REPLACEMENTS, $this->replacementKey($apiKey, $glossaryId));
+    }
+
+    private function replacementKey(string $apiKey, int $glossaryId): string
+    {
+        return hash_hmac('sha256', (string)$glossaryId, $apiKey);
+    }
+
+    private function findReplacement(string $apiKey, string $name): ?array
+    {
+        $matches = array_values(array_filter($this->inventory($apiKey), static fn (array $candidate): bool => $candidate['name'] === $name));
+        if (count($matches) > 1) {
+            throw new \RuntimeException('DeepL returned several copies of the replacement glossary.');
+        }
+        return $matches[0] ?? null;
+    }
+
+    private function completeReplacement(string $apiKey, int $glossaryId, array $replacement, ?Terminology $terms): void
+    {
+        $name = $replacement['name'];
+        $dictionaries = $replacement['dictionaries'];
+        $glossary = $this->findReplacement($apiKey, $name);
+        if ($glossary === null) {
+            try {
+                $glossary = $this->request($apiKey, 'POST', '', ['name' => $name, 'dictionaries' => $dictionaries]);
+            } catch (\RuntimeException $error) {
+                if (in_array($error->getCode(), [400, 413, 422], true)) {
+                    $replacement['creationRejected'] = true;
+                    $this->saveReplacement($apiKey, $glossaryId, $replacement);
+                }
+                throw $error;
+            }
+        }
+        $id = $glossary['glossary_id'] ?? '';
+        if ($id === '' || ($glossary['name'] ?? '') !== $name || count($glossary['dictionaries'] ?? []) !== count($dictionaries)) {
+            throw new \RuntimeException('DeepL has not confirmed the replacement glossary.');
+        }
+        foreach ($dictionaries as $dictionary) {
+            $pair = ['source_lang' => $dictionary['source_lang'], 'target_lang' => $dictionary['target_lang']];
+            if ($this->entryMap($this->dictionaryEntries($apiKey, $id, $pair)) !== $this->entryMap($dictionary['entries'])) {
+                throw new \RuntimeException('The replacement DeepL glossary contains different entries.');
+            }
+        }
+
+        $previousId = $replacement['previousId'];
+        $connection = $this->pool->getConnectionForTable(self::TABLE);
+        $connection->transactional(function () use ($connection, $previousId, $replacement, $apiKey, $terms, $id): void {
+            $pair = $terms === null ? [] : ($replacement['pair'] ?? $this->pair($terms));
+            if ($terms !== null && $replacement['dictionaryChanged']) {
+                $connection->delete(self::TABLE, ['remote_id' => $previousId] + array_map('strtolower', $pair));
+                $connection->delete(self::TABLE, ['remote_id' => $previousId, 'source_lang' => '', 'target_lang' => '']);
+            }
+            $connection->update(self::TABLE, ['remote_id' => $id], ['remote_id' => $previousId]);
+            if ($terms !== null) {
+                $this->bind($apiKey, $terms, $id, $pair);
+            }
+        });
+    }
+
+    public function prepare(string $apiKey, Terminology $terms): void
+    {
+        $name = 'AutoTranslate ' . $this->fingerprint($apiKey, $terms);
+        $stored = $this->boundId($apiKey, $terms);
+        if ($stored !== '') {
+            $remote = $this->request($apiKey, 'GET', '/' . rawurlencode($stored), null, true);
+            if ($remote !== []) {
+                $comparison = $this->compare($apiKey, $remote, $terms);
+                if ($comparison['matches']) {
+                    $this->bind($apiKey, $terms, $stored, $comparison['pair']);
+                    return;
+                }
+                throw new \RuntimeException('The linked DeepL dictionary differs from AutoTranslate. Compare and synchronize it in the Glossaries module.');
+            }
+        }
+
+        // A timed-out POST may have completed. Reconcile our deterministic name before creating again.
+        $inventory = $this->inventory($apiKey);
+        $matching = array_values(array_filter($inventory, static fn (array $glossary): bool =>
+            ($glossary['name'] ?? '') === $name
+        ));
+        if (count($matching) > 1) {
+            throw new \RuntimeException('DeepL has multiple glossaries for this AutoTranslate revision. Resolve the duplicate resources before publishing.');
+        }
+        $pair = $this->pair($terms);
+        if ($matching !== []) {
+            $glossary = $matching[0];
+            $comparison = $this->compare($apiKey, $glossary, $terms);
+            if (!$comparison['matches']) {
+                throw new \RuntimeException('The DeepL dictionary differs from this publication. Compare and synchronize it in the Glossaries module.');
+            }
+            $pair = $comparison['pair'];
+        } else {
+            $glossary = $this->request($apiKey, 'POST', '', [
+                'name' => $name,
+                'dictionaries' => [$this->payload($terms)],
+            ], false, count($inventory));
+            if (($glossary['name'] ?? '') !== $name || ($glossary['ready'] ?? true) === false
+                || (int)($this->dictionary($glossary, $this->pair($terms))['entry_count'] ?? -1) !== count($terms->entries)
+            ) {
+                throw new \RuntimeException('DeepL has not confirmed the expected AutoTranslate glossary dictionary.');
+            }
+        }
+        $this->bind($apiKey, $terms, $glossary['glossary_id'] ?? '', $pair);
+    }
+
+    public function compare(string $apiKey, array $glossary, Terminology $terms): array
+    {
+        $pairs = $this->translationPairs($terms->sourceLanguage, $terms->targetLanguage);
+        $dictionary = $this->matchingDictionary($glossary, $pairs);
+        $pair = $this->pair($terms);
+        $blocked = '';
+        if ($dictionary !== null) {
+            $pair = ['source_lang' => $dictionary['source_lang'], 'target_lang' => $dictionary['target_lang']];
+        } else {
+            foreach ($glossary['dictionaries'] ?? [] as $existing) {
+                $target = TerminologyResolver::language($existing['target_lang']);
+                if ($target !== $pair['target_lang']
+                    && TerminologyResolver::baseLanguage($target) === $pair['target_lang']) {
+                    if (count($pairs) === 1) {
+                        $blocked = 'DeepL cannot add a base language dictionary to a glossary that already uses regional variants of that language.';
+                    }
+                    $pair = $pairs[0];
+                    break;
+                }
+            }
+        }
+        $local = $this->entryMap($this->tsv($terms));
+        $remote = [];
+        $id = $glossary['glossary_id'];
+        if ($dictionary !== null) {
+            $remote = $this->entryMap($this->dictionaryEntries($apiKey, $id, $pair));
+        }
+        $differences = [];
+        foreach (array_diff_assoc($local, $remote) + array_diff_key($remote, $local) as $source => $value) {
+            $differences[] = ['source' => $source, 'local' => $local[$source] ?? '', 'remote' => $remote[$source] ?? ''];
+        }
+        return [
+            'matches' => $dictionary !== null && $local === $remote,
+            'exists' => $dictionary !== null,
+            'differences' => $differences,
+            'pair' => $pair,
+            'blocked' => $blocked,
+            'fingerprint' => $this->comparisonFingerprint($apiKey, $terms, $glossary, $pair, $dictionary !== null, $remote),
+        ];
+    }
+
+    private function comparisonFingerprint(
+        string $apiKey, Terminology $terms, array $glossary, array $pair, bool $exists, array $remote
+    ): string {
+        return hash('sha256', serialize([
+            $this->contextFingerprint($apiKey, $terms),
+            $this->pairKey($pair),
+            $glossary['glossary_id'],
+            $glossary['name'],
+            $exists,
+            $remote,
+        ]));
+    }
+
+    /** @param list<array{string, Terminology}> $active */
+    public function synchronizationBlock(string $apiKey, string $id, Terminology $terms, array $active, array $comparison): string
+    {
+        if (!$comparison['matches']) {
+            $pair = $comparison['pair'];
+            $fingerprint = $this->fingerprint($apiKey, $terms, $pair['target_lang']);
+            foreach ($active as [$otherKey, $otherTerms]) {
+                if (!in_array(array_map('strtolower', $pair), $this->translationPairs($otherTerms->sourceLanguage, $otherTerms->targetLanguage), true)) {
+                    continue;
+                }
+                $binding = $this->boundDictionary($otherKey, $otherTerms);
+                if (($binding['remote_id'] ?? '') === $id
+                    && $this->pairKey($binding) === $this->pairKey($pair)
+                    && $this->fingerprint($otherKey, $otherTerms, $pair['target_lang']) !== $fingerprint
+                ) {
+                    return 'Another AutoTranslate page context needs a different dictionary for this language pair. Choose a different glossary.';
+                }
+            }
+        }
+        return '';
+    }
+
+    public function isLinkedToWebVision(string $id): bool
+    {
+        $table = 'tx_deepltranslate_glossary';
+        return ExtensionManagementUtility::isLoaded('deepltranslate_glossary')
+            && $this->pool->getConnectionForTable($table)->count('*', $table, ['glossary_id' => $id, 'deleted' => 0]) > 0;
+    }
+
+    public function replacementBlock(string $id): string
+    {
+        $assignments = [];
+        foreach (GeneralUtility::makeInstance(SiteFinder::class)->getAllSites(false) as $site) {
+            foreach ($site->getConfiguration()['languages'] ?? [] as $language) {
+                if (in_array($id, self::selectedIds($language[self::SITE_LANGUAGE_FIELD] ?? null), true)) {
+                    $assignments[] = sprintf('%s [%d]', $site->getIdentifier(), $language['languageId']);
+                }
+            }
+        }
+        return $assignments === [] ? '' : sprintf(
+            'This glossary is selected in Site Configuration for %s. Remove these assignments or select a different glossary before replacing it.',
+            implode(', ', $assignments)
+        );
+    }
+
+    /** Caller holds the publication lock and has revalidated the comparison and references. */
+    public function synchronize(string $apiKey, array $glossary, Terminology $terms, array $comparison): void
+    {
+        $this->assertCompatibleComparison($comparison);
+        $id = $glossary['glossary_id'];
+        $pair = $comparison['pair'];
+        if (!$comparison['matches']) {
+            $result = $this->request($apiKey, 'PUT', '/' . rawurlencode($id) . '/dictionaries', $this->payload($terms, $pair));
+            if ((int)($this->dictionary(['dictionaries' => [$result]], $pair)['entry_count'] ?? -1) !== count($terms->entries)
+            ) {
+                throw new \RuntimeException('DeepL has not confirmed the synchronized dictionary. Compare the entries again.');
+            }
+        }
+
+        // A previous PUT may already have changed the entries before its response was lost.
+        $connection = $this->pool->getConnectionForTable(self::TABLE);
+        $connection->transactional(function () use ($connection, $apiKey, $terms, $id, $glossary, $comparison, $pair): void {
+            $connection->delete(self::TABLE, ['remote_id' => $id] + array_map('strtolower', $pair));
+            if ($comparison['exists'] && count($glossary['dictionaries']) === 1) {
+                // Older bindings without language codes represented a single dictionary.
+                $connection->delete(self::TABLE, ['remote_id' => $id, 'source_lang' => '', 'target_lang' => '']);
+            }
+            $this->bind($apiKey, $terms, $id, $pair);
+        });
+    }
+
+    private function assertCompatibleComparison(array $comparison): void
+    {
+        if ($comparison['blocked'] !== '') {
+            throw new \RuntimeException($comparison['blocked']);
+        }
+    }
+
+    private function bind(string $apiKey, Terminology $terms, string $id, array $pair): void
+    {
+        if ($id === '') {
+            throw new \RuntimeException('DeepL did not return a glossary ID.');
+        }
+        $connection = $this->pool->getConnectionForTable(self::TABLE);
+        $criteria = ['fingerprint' => $this->fingerprint($apiKey, $terms, $pair['target_lang'])];
+        $data = ['remote_id' => $id] + array_map('strtolower', $pair);
+        if ($connection->count('*', self::TABLE, $criteria) === 0) {
+            $connection->insert(self::TABLE, $criteria + $data);
+        } else {
+            $connection->update(self::TABLE, $data, $criteria);
+        }
+        $exact = $this->contextFingerprint($apiKey, $terms);
+        if ($exact !== $criteria['fingerprint']) {
+            $connection->delete(self::TABLE, ['fingerprint' => $exact]);
+        }
+    }
+
+    private function pair(Terminology $terms): array
+    {
+        return [
+            'source_lang' => TerminologyResolver::baseLanguage($terms->sourceLanguage),
+            'target_lang' => TerminologyResolver::baseLanguage($terms->targetLanguage),
+        ];
+    }
+
+    private function dictionary(array $glossary, array $pair): ?array
+    {
+        foreach ($glossary['dictionaries'] ?? [] as $dictionary) {
+            if (strtolower($dictionary['source_lang'] ?? '') === strtolower($pair['source_lang'])
+                && strtolower($dictionary['target_lang'] ?? '') === strtolower($pair['target_lang'])) {
+                return $dictionary;
+            }
+        }
+        return null;
+    }
+
+    private function dictionaryEntries(string $apiKey, string $id, array $pair): string
+    {
+        $result = $this->request($apiKey, 'GET', '/' . rawurlencode($id) . '/entries?' . http_build_query($pair));
+        $dictionary = $this->dictionary($result, $pair);
+        if (!isset($dictionary['entries']) || ($dictionary['entries_format'] ?? '') !== 'tsv') {
+            throw new \RuntimeException('DeepL did not return the entries for the selected language pair.');
+        }
+        return $dictionary['entries'];
+    }
+
+    private function payload(Terminology $terms, ?array $pair = null): array
+    {
+        return ($pair ?? $this->pair($terms)) + ['entries_format' => 'tsv', 'entries' => $this->tsv($terms)];
+    }
+
+    private function entryMap(string $tsv): array
+    {
+        $entries = [];
+        foreach (explode("\n", rtrim($tsv, "\r\n")) as $line) {
+            if ($line === '') {
+                continue;
+            }
+            $columns = explode("\t", rtrim($line, "\r"));
+            if (count($columns) !== 2 || array_key_exists($columns[0], $entries)) {
+                throw new \RuntimeException('DeepL returned glossary entries in an unexpected format.');
+            }
+            $entries[$columns[0]] = $columns[1];
+        }
+        ksort($entries, SORT_STRING);
+        return $entries;
+    }
+
+    public function contextFingerprint(string $apiKey, Terminology $terms): string
+    {
+        return $this->fingerprint($apiKey, $terms, $terms->targetLanguage);
+    }
+
+    public function fingerprint(string $apiKey, Terminology $terms, ?string $target = null): string
+    {
+        return hash_hmac('sha256', serialize([
+            DeeplApiHelper::endpoint($apiKey),
+            TerminologyResolver::baseLanguage($terms->sourceLanguage),
+            $target === null ? TerminologyResolver::baseLanguage($terms->targetLanguage) : TerminologyResolver::language($target),
+            $terms->entries,
+        ]), (string)($GLOBALS['TYPO3_CONF_VARS']['SYS']['encryptionKey'] ?? '') . $apiKey);
+    }
+
+    private function request(
+        string $apiKey, string $method, string $path = '', ?array $payload = null, bool $allowMissing = false, ?int $existing = null
+    ): array
+    {
+        if ($apiKey === '') {
+            throw new \RuntimeException('Configure a DeepL API key before publishing an AutoTranslate glossary.');
+        }
+        $options = [
+            'headers' => ['Authorization' => 'DeepL-Auth-Key ' . $apiKey],
+            'http_errors' => false,
+            'allow_redirects' => false,
+            'timeout' => 30,
+        ];
+        if ($payload !== null) {
+            $options['json'] = $payload;
+        }
+        try {
+            $url = DeeplApiHelper::endpoint($apiKey) . '/v3/glossaries' . $path;
+            $response = $method === 'GET'
+                ? DeeplApiHelper::requestWithBackoff($this->requests, $url, $method, $options)
+                : $this->requests->request($url, $method, $options);
+        } catch (\Exception $error) {
+            throw new \RuntimeException('The DeepL glossary request failed. Check the connection and compare the remote state before retrying.');
+        }
+        $status = $response->getStatusCode();
+        if ($status === 204 || ($allowMissing && $status === 404)) {
+            return [];
+        }
+        if ($status < 200 || $status >= 300) {
+            $body = json_decode((string)$response->getBody(), true);
+            $message = sprintf('DeepL rejected the glossary request (HTTP %d).', $status);
+            if ($status === 456) {
+                $message .= ' A DeepL quota was reached.';
+                if ($existing !== null) {
+                    $message .= sprintf(' Glossaries visible to this API key: %d. Compare an existing glossary to reuse it.', $existing);
+                }
+            }
+            if (is_string($body['message'] ?? null)) {
+                $detail = str_replace($apiKey, '[redacted]', $body['message']);
+                $message .= ' ' . mb_substr(trim(preg_replace('/[\p{C}]+/u', ' ', $detail) ?? ''), 0, 300);
+            }
+            throw new \RuntimeException($message, $status);
+        }
+        return json_decode((string)$response->getBody(), true, 512, JSON_THROW_ON_ERROR);
+    }
+
+    private function tsv(Terminology $terms): string
+    {
+        $lines = [];
+        foreach ($terms->entries as $entry) {
+            if (strlen($entry['source']) > 1024 || strlen($entry['target']) > 1024) {
+                throw new \RuntimeException('DeepL glossary terms are limited to 1024 UTF-8 bytes.');
+            }
+            $lines[] = $entry['source'] . "\t" . $entry['target'];
+        }
+        $tsv = implode("\n", $lines);
+        if (strlen($tsv) > 10 * 1024 * 1024) {
+            throw new \RuntimeException('The effective DeepL glossary dictionary exceeds 10 MiB.');
+        }
+        return $tsv;
+    }
+}

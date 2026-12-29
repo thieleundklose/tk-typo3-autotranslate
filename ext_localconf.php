@@ -1,10 +1,20 @@
 <?php
 defined('TYPO3') or die();
 
+$GLOBALS['TYPO3_CONF_VARS']['SYS']['formEngine']['formDataGroup']['siteConfiguration']
+    [\ThieleUndKlose\Autotranslate\UserFunction\FormEngine\SiteLanguageGlossaryData::class] = [
+        'depends' => [\TYPO3\CMS\Backend\Form\FormDataProvider\SiteDatabaseEditRow::class],
+        'before' => [\TYPO3\CMS\Backend\Form\FormDataProvider\TcaSelectItems::class],
+    ];
+
 $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass']['autotranslate'] =
     \ThieleUndKlose\Autotranslate\Hooks\DataHandler::class;
 $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass']['autotranslate'] =
     \ThieleUndKlose\Autotranslate\Hooks\DataHandler::class;
+$GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processDatamapClass']['autotranslateGlossary'] =
+    \ThieleUndKlose\Autotranslate\Hooks\GlossaryDataHandler::class;
+$GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass']['autotranslateGlossary'] =
+    \ThieleUndKlose\Autotranslate\Hooks\GlossaryDataHandler::class;
 $GLOBALS['TYPO3_CONF_VARS']['LOG']['ThieleUndKlose']['Autotranslate']['Command']['BatchTranslation']['writerConfiguration'] = [
     \Psr\Log\LogLevel::INFO => [
         \TYPO3\CMS\Core\Log\Writer\DatabaseWriter::class => [
@@ -64,4 +74,12 @@ $GLOBALS['TYPO3_CONF_VARS']['SYS']['caching']['cacheConfigurations']['autotransl
 
 $GLOBALS['TYPO3_CONF_VARS']['SYS']['caching']['cacheConfigurations']['autotranslate_cache'] = [
     'backend' => \TYPO3\CMS\Core\Cache\Backend\FileBackend::class,
+];
+
+$GLOBALS['TYPO3_CONF_VARS']['BE']['customPermOptions']['autotranslateGlossary'] = [
+    'header' => 'LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:permissions.header',
+    'items' => [
+        'publish' => ['LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:permissions.publish'],
+        'synchronize' => ['LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:permissions.synchronize'],
+    ],
 ];

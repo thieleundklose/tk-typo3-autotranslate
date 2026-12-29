@@ -22,6 +22,21 @@ services:
         command: "autotranslate:slugs:repair"
         description: "Regenerate default-language page slugs and repair translated parent paths."
 
+  ThieleUndKlose\Autotranslate\Service\ManagedGlossaryService:
+    public: true
+
+  ThieleUndKlose\Autotranslate\UserFunction\FormEngine\GlossaryLanguageItems:
+    public: true
+
+  ThieleUndKlose\Autotranslate\Service\DeepLTerminologyStore:
+    public: true
+
+  ThieleUndKlose\Autotranslate\Command\PublishGlossary:
+    tags:
+      - name: console.command
+        command: 'autotranslate:glossary:publish'
+        description: 'Publish an AutoTranslate glossary and prepare the effective terminology.'
+
   ThieleUndKlose\Autotranslate\TsConfig\Loader:
     public: true
     tags:

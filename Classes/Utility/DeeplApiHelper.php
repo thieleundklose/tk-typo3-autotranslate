@@ -8,8 +8,10 @@ use DeepL\AuthorizationException;
 use DeepL\DeepLException;
 use DeepL\TooManyRequestsException;
 use DeepL\TranslatorOptions;
+use Psr\Http\Message\ResponseInterface;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
 use ThieleUndKlose\Autotranslate\Translation\DeepLTranslationProvider;
+use TYPO3\CMS\Core\Http\RequestFactory;
 
 class DeeplApiHelper
 {
@@ -23,6 +25,39 @@ class DeeplApiHelper
     public static function createTranslator(string $apiKey): Translator
     {
         return new Translator($apiKey, self::translatorOptions());
+    }
+
+    public static function endpoint(string $apiKey): string
+    {
+        return substr($apiKey, -3) === ':fx' ? 'https://api-free.deepl.com' : 'https://api.deepl.com';
+    }
+
+    public static function requestWithBackoff(
+        RequestFactory $requests, string $url, string $method, array $options
+    ): ResponseInterface {
+        foreach ([250000, 500000] as $delay) {
+            $response = $requests->request($url, $method, $options);
+            if (!in_array($response->getStatusCode(), [429, 500, 502, 503, 504, 529], true)) {
+                return $response;
+            }
+
+            $retryAfter = trim($response->getHeaderLine('Retry-After'));
+            if ($retryAfter !== '') {
+                $now = time();
+                $retryDate = ctype_digit($retryAfter) ? $now + (int)$retryAfter : strtotime($retryAfter);
+                if ($retryDate !== false) {
+                    $seconds = max(0, $retryDate - $now);
+                    if ($seconds > 5) {
+                        return $response;
+                    }
+                    $delay = $seconds * 1000000;
+                }
+            }
+            if ($delay > 0) {
+                usleep($delay);
+            }
+        }
+        return $requests->request($url, $method, $options);
     }
 
     /**

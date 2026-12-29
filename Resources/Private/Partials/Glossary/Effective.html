@@ -1,0 +1,59 @@
+<html data-namespace-typo3-fluid="true" xmlns:f="http://typo3.org/ns/TYPO3/CMS/Fluid/ViewHelpers" xmlns:core="http://typo3.org/ns/TYPO3/CMS/Core/ViewHelpers">
+<h2><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:view.effective" /> <f:render partial="Glossary/Help" arguments="{topic: 'effective'}" /></h2>
+<f:if condition="!{nativeMode}"><p class="alert alert-info"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.previewOnly" /></p></f:if>
+<f:if condition="!{languages}"><p><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.noLanguages" /></p></f:if>
+<f:if condition="{languages}">
+    <f:form action="index" method="post" additionalParams="{selectionParams}" class="mb-3">
+        <label for="glossary-language"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:language.target" /></label>
+        <select id="glossary-language" name="targetLanguage" class="form-select form-control"
+                data-global-event="change" data-action-submit="$form">
+            <f:for each="{languages}" as="language">
+                <option value="{language.languageId}" {f:if(condition: '{language.languageId} == {selectedLanguage.languageId}', then: 'selected')}>{language.title}</option>
+            </f:for>
+        </select>
+        <noscript><button type="submit" class="btn btn-default mt-2"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:view.effective" /></button></noscript>
+    </f:form>
+    <f:if condition="{effectivePartial}">
+        <p class="alert alert-info"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.effectivePartial" /></p>
+    </f:if>
+    <f:if condition="{termsError}">
+        <f:then><p class="alert alert-danger">{termsError}</p></f:then>
+        <f:else>
+            <f:if condition="{effective}">
+                <f:then>
+                    <table class="table table-striped">
+                        <thead>
+                            <tr>
+                                <th><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.source" /></th>
+                                <th><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.target" /></th>
+                                <th><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.glossaryId" /></th>
+                                <th><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.pageId" /></th>
+                                <th><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.origin" /></th>
+                            </tr>
+                        </thead>
+                        <tbody><f:for each="{effective}" as="term">
+                            <tr>
+                                <td>{term.source}</td><td>{term.target}</td>
+                                <td>
+                                    <f:if condition="{term.editUrl}">
+                                        <f:then><a href="{term.editUrl}">{term.glossary}</a></f:then>
+                                        <f:else>{term.glossary}</f:else>
+                                    </f:if>
+                                </td>
+                                <td>
+                                    <f:if condition="{term.pageUrl}">
+                                        <f:then><a href="{term.pageUrl}">{term.pageId}</a></f:then>
+                                        <f:else>{term.pageId}</f:else>
+                                    </f:if>
+                                </td>
+                                <td><span class="badge badge-{term.color}"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.{term.origin}" /></span></td>
+                            </tr>
+                        </f:for></tbody>
+                    </table>
+                </f:then>
+                <f:else if="!{effectivePartial}"><p><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.noPublished" arguments="{0: siteSourceLocale, 1: selectedLanguage.localeCode}" /></p></f:else>
+            </f:if>
+        </f:else>
+    </f:if>
+</f:if>
+</html>

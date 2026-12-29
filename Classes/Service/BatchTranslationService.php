@@ -89,36 +89,40 @@ class BatchTranslationService implements LoggerAwareInterface
         $tablesToTranslate = TranslationHelper::tablesToTranslate();
         $translationResult = new TranslationResult();
         try {
-            foreach ($tablesToTranslate as $table) {
-                if ($table === 'pages') {
-                    // translate page
-                    $translationResult->merge(
-                        $translator->translateWithResult($table, $item->getPid(), null, (string)$item->getSysLanguageUid(), $item->getMode(), $changedFields)
-                    );
-                } else {
-                    $constraints = [
-                        "pid = " . $item->getPid(),
-                        "sys_language_uid = " . $defaultLanguage->getLanguageId(),
-                    ];
-
-                    // if record has column for exclude deleted
-                    if (isset($GLOBALS['TCA'][$table]['ctrl']['delete'])) {
-                        $constraints[] = $GLOBALS['TCA'][$table]['ctrl']['delete'] . ' = 0';
-                    }
-
-                    if ($table === 'tt_content') {
-                        $translationResult->merge($this->translateGridElements($translator, $constraints, $item, $changedFields));
-                        $translationResult->merge($this->translateRegularContent($translator, $constraints, $item, $changedFields));
+            Translator::withTranslationRun(function () use (
+                $tablesToTranslate, $translationResult, $translator, $item, $changedFields, $defaultLanguage
+            ): void {
+                foreach ($tablesToTranslate as $table) {
+                    if ($table === 'pages') {
+                        // translate page
+                        $translationResult->merge(
+                            $translator->translateWithResult($table, $item->getPid(), null, (string)$item->getSysLanguageUid(), $item->getMode(), $changedFields)
+                        );
                     } else {
-                        $records = Records::getRecords($table, 'uid', $constraints);
-                        foreach ($records as $uid) {
-                            $translationResult->merge(
-                                $translator->translateWithResult($table, $uid, null, (string)$item->getSysLanguageUid(), $item->getMode(), $changedFields)
-                            );
+                        $constraints = [
+                            "pid = " . $item->getPid(),
+                            "sys_language_uid = " . $defaultLanguage->getLanguageId(),
+                        ];
+
+                        // if record has column for exclude deleted
+                        if (isset($GLOBALS['TCA'][$table]['ctrl']['delete'])) {
+                            $constraints[] = $GLOBALS['TCA'][$table]['ctrl']['delete'] . ' = 0';
+                        }
+
+                        if ($table === 'tt_content') {
+                            $translationResult->merge($this->translateGridElements($translator, $constraints, $item, $changedFields));
+                            $translationResult->merge($this->translateRegularContent($translator, $constraints, $item, $changedFields));
+                        } else {
+                            $records = Records::getRecords($table, 'uid', $constraints);
+                            foreach ($records as $uid) {
+                                $translationResult->merge(
+                                    $translator->translateWithResult($table, $uid, null, (string)$item->getSysLanguageUid(), $item->getMode(), $changedFields)
+                                );
+                            }
                         }
                     }
                 }
-            }
+            });
         } catch (\Throwable $e) {
             return $this->fail(
                 $item,

@@ -26,13 +26,19 @@ use Psr\Log\LoggerAwareInterface;
 use Psr\Log\LoggerAwareTrait;
 use Psr\EventDispatcher\EventDispatcherInterface;
 use ThieleUndKlose\Autotranslate\Event\AfterTranslateEvent;
+use ThieleUndKlose\Autotranslate\Service\DeepLTerminologyStore;
 use ThieleUndKlose\Autotranslate\Service\GlossaryService;
+use ThieleUndKlose\Autotranslate\Service\ManagedGlossaryService;
 use ThieleUndKlose\Autotranslate\Service\TranslationCacheService;
+use ThieleUndKlose\Autotranslate\Translation\DeepLGlossaryTranslationProvider;
+use ThieleUndKlose\Autotranslate\Translation\DeepLTranslationProvider;
 use ThieleUndKlose\Autotranslate\Translation\GlossaryTranslationProviderInterface;
+use ThieleUndKlose\Autotranslate\Translation\GlossaryMode;
 use ThieleUndKlose\Autotranslate\Translation\TranslationProviderFactory;
 use ThieleUndKlose\Autotranslate\Translation\TranslationProviderInterface;
 use ThieleUndKlose\Autotranslate\ValueObject\TranslationResult;
 use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
+use TYPO3\CMS\Core\Http\RequestFactory;
 
 class Translator implements LoggerAwareInterface
 {
@@ -441,7 +447,12 @@ class Translator implements LoggerAwareInterface
         ?array $changedFields,
         array $processedReferences = []
     ): void {
-        if ($this->providerValidated || TranslationProviderFactory::usesCustomProvider()) {
+        $siteConfiguration = TranslationHelper::siteConfigurationValue($this->pageId) ?? [];
+        $glossaryMode = ManagedGlossaryService::mode($siteConfiguration);
+        $hasDeepLSelection = GlossaryMode::allowsSiteGlossaries($siteConfiguration)
+            && !TranslationProviderFactory::usesCustomProvider() && $this->deepLGlossaryIds($targetLanguageUid) !== [];
+        if ($glossaryMode !== GlossaryMode::NATIVE && !$hasDeepLSelection
+            && ($this->providerValidated || TranslationProviderFactory::usesCustomProvider())) {
             return;
         }
 
@@ -1103,9 +1114,33 @@ class Translator implements LoggerAwareInterface
         if (count($toTranslate) > 0 && $deeplTargetLang !== null) {
             $provider = TranslationProviderFactory::create($this->apiKey);
 
-            if ($provider instanceof GlossaryTranslationProviderInterface && $deeplSourceLang && $deeplTargetLang && TranslationHelper::glossaryEnabled($this->pageId)) {
+            $siteConfiguration = TranslationHelper::siteConfigurationValue($this->pageId) ?? [];
+            $glossaryMode = ManagedGlossaryService::mode($siteConfiguration);
+            $glossaryPageId = $table === 'pages' ? (int)$record['uid'] : (int)$this->pageId;
+            $selectedIds = $provider instanceof DeepLTranslationProvider && GlossaryMode::allowsSiteGlossaries($siteConfiguration)
+                ? $this->deepLGlossaryIds($targetLanguageUid) : [];
+            if ($glossaryMode === GlossaryMode::WEBVISION && $provider instanceof GlossaryTranslationProviderInterface && $deeplSourceLang) {
                 $glossary = $this->glossaryService->getGlossaryForProvider($deeplSourceLang, $deeplTargetLang, $this->pageId, $provider);
                 $glossaryId = $glossary !== null ? $glossary->glossaryId : null;
+            }
+            if ($selectedIds !== []) {
+                if ($glossaryMode === GlossaryMode::NATIVE) {
+                    $terminology = GeneralUtility::makeInstance(ManagedGlossaryService::class)->effectiveTerminology(
+                        $glossaryPageId, $targetLanguageUid, $deeplSourceLang, $deeplTargetLang
+                    );
+                    if ($terminology !== null) {
+                        $glossaryId = GeneralUtility::makeInstance(DeepLTerminologyStore::class)->getId((string)$this->apiKey, $terminology);
+                    }
+                }
+                if ($glossaryId !== null) {
+                    $selectedIds[] = $glossaryId;
+                    $glossaryId = null;
+                }
+                $provider = $this->scopeDeepLGlossaries($provider, $selectedIds, $deeplSourceLang, $deeplTargetLang);
+            } elseif ($glossaryMode === GlossaryMode::NATIVE) {
+                $provider = GeneralUtility::makeInstance(ManagedGlossaryService::class)->scopeProvider(
+                    $provider, $glossaryPageId, $targetLanguageUid, $deeplSourceLang, $deeplTargetLang
+                );
             }
 
             foreach (array_keys($toTranslate) as $field) {
@@ -2020,6 +2055,43 @@ class Translator implements LoggerAwareInterface
         }
 
         return null;
+    }
+
+    private function deepLGlossaryIds(int $languageId): array
+    {
+        foreach ($this->siteLanguages as $language) {
+            if ((int)$language['languageId'] === $languageId) {
+                return DeepLTerminologyStore::selectedIds($language[DeepLTerminologyStore::SITE_LANGUAGE_FIELD] ?? null);
+            }
+        }
+        return [];
+    }
+
+    private function scopeDeepLGlossaries(
+        DeepLTranslationProvider $provider, array $ids, ?string $source, string $target
+    ): TranslationProviderInterface {
+        $ids = array_unique($ids);
+        $limit = DeepLTerminologyStore::MAX_TRANSLATION_GLOSSARIES;
+        if (count($ids) > $limit) {
+            throw new \RuntimeException(sprintf(
+                'DeepL supports up to %d glossaries per translation. This translation would use %d. Reduce the selection in Site Configuration.',
+                $limit, count($ids)
+            ));
+        }
+        if ($source === null || trim($source) === '') {
+            throw new \RuntimeException('Configure an explicit source language in Site Configuration to use the selected DeepL glossaries.');
+        }
+
+        $apiKey = (string)$this->apiKey;
+        $store = GeneralUtility::makeInstance(DeepLTerminologyStore::class);
+        $revisions = [];
+        foreach ($ids as $id) {
+            $fetch = static fn (): string => $store->dictionaryRevision($apiKey, $id, $source, $target);
+            $revisions[$id] = self::$translationRun === null
+                ? $fetch()
+                : self::$translationRun->glossaryRevision($apiKey, $id, $source, $target, $fetch);
+        }
+        return new DeepLGlossaryTranslationProvider($provider, GeneralUtility::makeInstance(RequestFactory::class), $apiKey, $revisions);
     }
 
     /**

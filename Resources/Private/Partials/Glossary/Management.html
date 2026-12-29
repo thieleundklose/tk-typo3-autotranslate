@@ -1,0 +1,28 @@
+<html data-namespace-typo3-fluid="true" xmlns:f="http://typo3.org/ns/TYPO3/CMS/Fluid/ViewHelpers" xmlns:core="http://typo3.org/ns/TYPO3/CMS/Core/ViewHelpers">
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+    <h1 class="m-0"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:mlang_labels_tablabel" /></h1>
+    <f:if condition="{mode}">
+        <span class="badge {f:if(condition: nativeMode, then: 'badge-secondary', else: 'badge-warning')}">
+            <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:view.mode" /> · <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:{modeLabel}" />
+        </span>
+    </f:if>
+</div>
+<f:if condition="{error}"><p class="alert alert-danger">{error}</p></f:if>
+<f:if condition="{message}"><p class="alert alert-success">{message}</p></f:if>
+<f:if condition="{viewName} == 'effective'">
+    <f:then><f:render partial="Glossary/Effective" arguments="{_all}" /></f:then>
+    <f:else>
+        <f:if condition="{glossaries}">
+            <f:then><f:render partial="Glossary/Selection" arguments="{_all}" /></f:then>
+            <f:else>
+                <p><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.choosePage" /></p>
+                <f:if condition="{newGlossary}"><p><a class="btn btn-default" href="{newGlossary}"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.create" /></a></p></f:if>
+            </f:else>
+        </f:if>
+        <f:if condition="{viewName} == 'sync'">
+            <f:then><f:render partial="Glossary/Synchronization" arguments="{_all}" /></f:then>
+            <f:else if="{canReadTerms}"><f:render partial="Glossary/Terms" arguments="{_all}" /></f:else>
+        </f:if>
+    </f:else>
+</f:if>
+</html>

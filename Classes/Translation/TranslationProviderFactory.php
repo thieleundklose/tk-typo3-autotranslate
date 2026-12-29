@@ -12,7 +12,7 @@ final class TranslationProviderFactory
 {
     public static function create(?string $apiKey): TranslationProviderInterface
     {
-        return self::customProvider() ?? new DeepLTranslationProvider(DeeplApiHelper::createTranslator((string)$apiKey));
+        return self::customProvider() ?? new DeepLTranslationProvider(DeeplApiHelper::createTranslator((string)$apiKey), null, $apiKey);
     }
 
     public static function usesCustomProvider(): bool

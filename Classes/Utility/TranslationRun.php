@@ -10,6 +10,13 @@ final class TranslationRun
     private array $completed = [];
     private array $existing = [];
     private array $changes = [];
+    private array $glossaryRevisions = [];
+
+    public function glossaryRevision(string $apiKey, string $id, string $source, string $target, callable $fetch): string
+    {
+        $key = hash('sha256', serialize([$apiKey, $id, $source, $target]));
+        return $this->glossaryRevisions[$key] ??= $fetch();
+    }
 
     public function rememberChanges(string $table, int $uid, ?array $fields): void
     {

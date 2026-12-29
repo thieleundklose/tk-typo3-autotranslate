@@ -1,7 +1,10 @@
 <?php
 
+use ThieleUndKlose\Autotranslate\Service\DeepLTerminologyStore;
 use ThieleUndKlose\Autotranslate\Translation\TranslationProviderFactory;
+use ThieleUndKlose\Autotranslate\UserFunction\FormEngine\DeepLGlossaryItems;
 use TYPO3\CMS\Core\Site\SiteFinder;
+use TYPO3\CMS\Core\Information\Typo3Version;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
 use ThieleUndKlose\Autotranslate\Utility\TranslationHelper;
 use ThieleUndKlose\Autotranslate\Utility\SlugUtility;
@@ -55,23 +58,33 @@ $GLOBALS['SiteConfiguration']['site']['columns']['deeplAuthKey'] = [
 ];
 $palettes['deeplAuthKey'] = ['showitem' => 'deeplAuthKey'];
 
-$GLOBALS['SiteConfiguration']['site']['columns']['autotranslateUseDeeplGlossary'] = [
-    'label' => 'Enable the use of the DeepL Translate glossary',
-    'description' => 'In TYPO3 >= v12 you can use DeepL Glossaries from https://extensions.typo3.org/extension/deepltranslate_glossary',
+$webVisionLoaded = ExtensionManagementUtility::isLoaded('deepltranslate_glossary');
+$glossaryLabels = 'LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:';
+$glossaryModeItems = [
+    ['Automatic', 'automatic'],
+    ['AutoTranslate', 'autotranslate'],
+    [$glossaryLabels . ($webVisionLoaded ? 'mode.webvision' : 'mode.webvisionInactive'), 'webvision'],
+    ['Off', 'off'],
+];
+if ((new Typo3Version())->getMajorVersion() >= 12) {
+    $glossaryModeItems = array_map(static fn (array $item): array => ['label' => $item[0], 'value' => $item[1]], $glossaryModeItems);
+}
+$GLOBALS['SiteConfiguration']['site']['columns']['autotranslateGlossaryMode'] = [
+    'label' => 'Glossary mode',
+    'description' => $glossaryLabels . 'mode.description',
     'config' => [
-        'type' => 'check',
-        'renderType' => 'checkboxToggle',
-        'default' => 0,
-        'readOnly' => !ExtensionManagementUtility::isLoaded('deepltranslate_glossary'),
-        'items' => [
-            [
-                0 => '',
-                1 => ''
-            ]
-        ]
+        'type' => 'select',
+        'renderType' => 'selectSingle',
+        'items' => $glossaryModeItems,
+        'default' => 'automatic',
     ],
 ];
-$palettes['deeplGlossary'] = ['showitem' => 'autotranslateUseDeeplGlossary'];
+$GLOBALS['SiteConfiguration']['site']['columns']['autotranslateGlobalGlossaries'] = [
+    'label' => 'Global AutoTranslate glossaries',
+    'description' => 'Comma-separated record IDs. These glossaries provide the terminology inherited by the whole site.',
+    'config' => ['type' => 'input', 'eval' => 'trim'],
+];
+$palettes['deeplGlossary'] = ['showitem' => 'autotranslateGlossaryMode,autotranslateGlobalGlossaries'];
 
 // add translateable tables
 $tablesToTranslate = TranslationHelper::tablesToTranslate();
@@ -277,8 +290,24 @@ $GLOBALS['SiteConfiguration']['site_language']['columns']['deeplTargetLang'] = [
     ],
 ];
 
+$GLOBALS['SiteConfiguration']['site_language']['columns'][DeepLTerminologyStore::SITE_LANGUAGE_FIELD] = [
+    'label' => $glossaryLabels . 'siteSelection.label',
+    'description' => $glossaryLabels . 'siteSelection.description',
+    'displayCond' => 'FIELD:languageId:>:0',
+    'config' => [
+        'type' => 'select',
+        'renderType' => 'selectMultipleSideBySide',
+        'items' => [],
+        'itemsProcFunc' => DeepLGlossaryItems::class . '->itemsProcFunc',
+        'siteIdentifier' => $configuredSite === null ? '' : $configuredSite->getIdentifier(),
+        'size' => 5,
+        'maxitems' => DeepLTerminologyStore::MAX_TRANSLATION_GLOSSARIES,
+        'readOnly' => $usesCustomProvider,
+    ],
+];
+
 $GLOBALS['SiteConfiguration']['site_language']['palettes']['autotranslate'] = [
-    'showitem' => 'deeplSourceLang,deeplTargetLang',
+    'showitem' => 'deeplSourceLang,deeplTargetLang,--linebreak--,' . DeepLTerminologyStore::SITE_LANGUAGE_FIELD,
 ];
 
 $GLOBALS['SiteConfiguration']['site_language']['types']['1']['showitem'] = str_replace(

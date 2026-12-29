@@ -5,6 +5,35 @@ CREATE TABLE pages (
     autotranslate_exclude tinyint(4) DEFAULT '0' NOT NULL,
     autotranslate_languages varchar(255) DEFAULT NULL,
     autotranslate_last int(11) DEFAULT '0' NOT NULL,
+    autotranslate_glossaries text,
+);
+
+CREATE TABLE tx_autotranslate_glossary (
+    title varchar(255) DEFAULT '' NOT NULL,
+    is_global smallint DEFAULT '0' NOT NULL,
+    source_language varchar(63) DEFAULT '' NOT NULL,
+    target_language varchar(63) DEFAULT '' NOT NULL,
+    entries int unsigned DEFAULT '0' NOT NULL,
+    published_terms mediumtext,
+    KEY pid (pid)
+);
+
+CREATE TABLE tx_autotranslate_glossary_entry (
+    glossary int unsigned DEFAULT '0' NOT NULL,
+    source_language varchar(63) DEFAULT '' NOT NULL,
+    target_language varchar(63) DEFAULT '' NOT NULL,
+    source_term text NOT NULL,
+    target_term text NOT NULL,
+    KEY glossary (glossary)
+);
+
+CREATE TABLE tx_autotranslate_glossary_resource (
+    fingerprint char(64) DEFAULT '' NOT NULL,
+    remote_id varchar(64) DEFAULT '' NOT NULL,
+    source_lang varchar(63) DEFAULT '' NOT NULL,
+    target_lang varchar(63) DEFAULT '' NOT NULL,
+    PRIMARY KEY (fingerprint),
+    KEY remote_dictionary (remote_id, source_lang, target_lang)
 );
 
 #

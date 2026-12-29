@@ -178,7 +178,7 @@ class DataHandler implements SingletonInterface
         if ($pid === false) {
             return;
         }
-        $pageId = ($pid === 0 && $table === 'pages') ? $recordUid : $pid;
+        $pageId = $table === 'pages' ? $recordUid : $pid;
         $pageId = TranslationHelper::resolveSitePageId((int)$pageId, $table);
 
         if ($pageId === 0) {

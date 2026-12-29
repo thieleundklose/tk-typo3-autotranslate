@@ -14,6 +14,10 @@ Select the target language for each site language you want to translate into. Th
 
 If glossary support is enabled, the source language must be configured explicitly. DeepL glossaries require both source and target languages.
 
+With DeepL as the translation provider, save the source and target languages, then open the target language and select **Existing DeepL glossaries**. The list shows the glossaries available to this site's API key that contain a dictionary for the selected language pair. For a regional target such as German (Switzerland), the list also includes dictionaries for the base language. The selection applies to every page in the site for that target language. You can use those glossaries immediately.
+
+AutoTranslate includes the published glossary effective for the page when the glossary mode is **AutoTranslate**, or the applicable WebVision glossary when the mode is **DeepL Translate (Glossary)**. Direct selections work even when **Automatic** leaves the WebVision glossary disabled. Set the mode to **Off** to disable all glossary use. Each DeepL ID counts once. DeepL accepts up to five distinct IDs per translation, including the glossary effective for the page. A missing dictionary or a selection over the limit stops translation for the affected language until you correct the selection.
+
 ### Translatable types
 
 You can choose for which of the supported content types (pages, tt_content or additional tables configured in [extension settings](../ExtensionConfiguration/Readme.md)) the automatic translation should be active.
@@ -28,9 +32,9 @@ In the example, translations for pages are active. The title of the pages and fi
 
 ### Glossary support
 
-Glossary support can be enabled in the site configuration when `deepltranslate_glossary` is installed.
+Choose **Automatic**, **AutoTranslate**, **DeepL Translate (Glossary)**, or **Off** in the site configuration. Automatic respects the previous WebVision setting while its extension is active and selects AutoTranslate otherwise. Add global AutoTranslate glossary IDs here for shared terminology. Local AutoTranslate glossaries are inherited along the page tree up to the site root.
 
-For troubleshooting synchronized glossaries and the `glossary_ready` state, see [Glossary Support](../Glossary/Readme.md).
+For publication, WebVision integration, and troubleshooting, see [Glossary Support](../Glossary/Readme.md).
 
 ### Record-level exclusion
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Feature
+- Added provider-independent AutoTranslate glossaries with language pairs, terms inherited up to the site root, and shared global glossaries. Each site can select its glossary mode. Automatic mode respects the existing DeepL Translate (Glossary) setting while that extension is active.
+- Added the Glossaries, Synchronization and Effective terminology views to the TYPO3 backend module. Administrators can compare and synchronize DeepL dictionaries, review the publication preview, and see where effective terms come from.
+- Added editor access to Effective terminology and separate backend group permissions for glossary publication and synchronization of linked DeepL dictionaries.
+- Added per-target-language selection of existing DeepL glossaries in Site Configuration, with language-pair validation and support for up to five distinct glossaries including the effective published glossary.
+
 ## [2.14.0] - 2026-12-20
 
 ### Feature

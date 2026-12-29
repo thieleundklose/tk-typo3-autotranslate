@@ -1,0 +1,52 @@
+<html data-namespace-typo3-fluid="true" xmlns:f="http://typo3.org/ns/TYPO3/CMS/Fluid/ViewHelpers" xmlns:core="http://typo3.org/ns/TYPO3/CMS/Core/ViewHelpers">
+<f:if condition="{deepLReplacementPending} && {mayManageDeepLAccount}">
+    <f:form action="index" method="post" additionalParams="{selectionParams}" class="alert alert-warning">
+        <input type="hidden" name="target" value="{selectedGlossary.uid}" />
+        <f:if condition="{deepLRestoring}">
+            <f:then><p><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.restorationPending" /></p></f:then>
+            <f:else>
+                <p><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.replacementPending" /></p>
+                <f:if condition="{deepLReplacementRejected}">
+                    <p><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.replacementRejected" /></p>
+                </f:if>
+                <button class="btn btn-default" name="operation" value="deepl-resume-replacement">
+                    <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.resumeReplacement" />
+                </button>
+            </f:else>
+        </f:if>
+        <f:if condition="{deepLCanRestore}">
+            <button class="btn btn-default" name="operation" value="deepl-restore-replacement">
+                <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.restoreOriginal" />
+            </button>
+        </f:if>
+    </f:form>
+</f:if>
+<f:if condition="{deepLReplacementPending} && !{mayManageDeepLAccount}">
+    <p class="alert alert-warning"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:permissions.replacementPending" /></p>
+</f:if>
+<f:if condition="{deepLRemoteMissing}"><p class="alert alert-warning"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.remoteMissing" /></p></f:if>
+<f:if condition="{showDeepLAccount} || {showScopedDeepL}">
+    <f:render partial="Glossary/DeepLAccount" arguments="{_all}" />
+</f:if>
+<f:if condition="{publication}">
+    <details class="mt-3">
+        <summary class="mb-2"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.preview" /></summary>
+        <p><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.counts" arguments="{0: publication.entries, 1: publication.scopes, 2: publication.combinations}" /></p>
+    </details>
+    <f:if condition="!{publication.scopes} && {publication.entries}">
+        <p class="alert alert-warning"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.mismatch" /></p>
+    </f:if>
+</f:if>
+<f:if condition="{showPublish} && !{deepLReplacementPending}">
+    <f:form action="index" method="post" additionalParams="{selectionParams}" class="mt-3">
+        <input type="hidden" name="target" value="{selectedGlossary.uid}" />
+        <button class="btn {f:if(condition: deepLAccount, then: 'btn-default', else: 'btn-primary')}" name="operation" value="publish">
+            <f:if condition="{deepLRemoteMissing}">
+                <f:then><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.republish" /></f:then>
+                <f:else if="{deepLAccount} && {deepLCombinations}"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.publishNewDeepL" /></f:else>
+                <f:else><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.publish" /></f:else>
+            </f:if>
+        </button>
+    </f:form>
+</f:if>
+</html>

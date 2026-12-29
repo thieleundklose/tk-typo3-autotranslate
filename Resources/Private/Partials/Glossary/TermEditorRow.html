@@ -1,0 +1,56 @@
+<html data-namespace-typo3-fluid="true" xmlns:f="http://typo3.org/ns/TYPO3/CMS/Fluid/ViewHelpers" xmlns:core="http://typo3.org/ns/TYPO3/CMS/Core/ViewHelpers">
+<tr class="table-active" id="term-row-{f:if(condition: termInput.uid, then: termInput.uid, else: 'new')}">
+    <f:if condition="{confirmRemoval}">
+        <f:then>
+            <td colspan="4">
+                <div class="d-flex flex-wrap gap-2 align-items-center justify-content-between">
+                    <div><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.confirm" /> <strong>{termInput.source_term} → {termInput.target_term}</strong></div>
+                    <div class="text-nowrap">
+                        <button type="submit" form="term-editor" class="btn btn-sm btn-danger" autofocus="autofocus">
+                            <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.remove" />
+                        </button>
+                        <f:link.action action="index" additionalParams="{selectionParams}" class="btn btn-sm btn-default">
+                            <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.cancel" />
+                        </f:link.action>
+                    </div>
+                </div>
+            </td>
+        </f:then>
+        <f:else>
+            <f:variable name="sourceLabel" value="{f:translate(key: 'LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.source')}" />
+            <f:variable name="targetLabel" value="{f:translate(key: 'LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.target')}" />
+            <td>
+                <label for="term-source" class="visually-hidden">{sourceLabel}</label>
+                <input id="term-source" class="form-control form-control-sm" form="term-editor" name="source_term"
+                       value="{termInput.source_term}" placeholder="{sourceLabel}" required="required"
+                       {f:if(condition: termInput.uid, then: 'autofocus')} />
+            </td>
+            <td>
+                <label for="term-target" class="visually-hidden">{targetLabel}</label>
+                <input id="term-target" class="form-control form-control-sm" form="term-editor" name="target_term"
+                       value="{termInput.target_term}" placeholder="{targetLabel}" required="required" />
+            </td>
+            <td class="text-center">
+                <div class="form-check form-switch mb-0 d-inline-block">
+                    <input id="term-hidden" class="form-check-input" type="checkbox" role="switch" form="term-editor"
+                           name="hidden" value="1" {f:if(condition: termInput.hidden, then: 'checked')} />
+                    <label class="visually-hidden" for="term-hidden"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.hide" /></label>
+                </div>
+            </td>
+            <td class="text-end text-nowrap">
+                <button type="submit" form="term-editor" class="btn btn-sm btn-primary">
+                    <f:if condition="{termInput.uid}">
+                        <f:then><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.save" /></f:then>
+                        <f:else><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.add" /></f:else>
+                    </f:if>
+                </button>
+                <f:if condition="{termInput.uid}">
+                    <f:link.action action="index" additionalParams="{selectionParams}" class="btn btn-sm btn-default">
+                        <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.cancel" />
+                    </f:link.action>
+                </f:if>
+            </td>
+        </f:else>
+    </f:if>
+</tr>
+</html>

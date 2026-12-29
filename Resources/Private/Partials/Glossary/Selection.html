@@ -1,0 +1,34 @@
+<html data-namespace-typo3-fluid="true" xmlns:f="http://typo3.org/ns/TYPO3/CMS/Fluid/ViewHelpers" xmlns:core="http://typo3.org/ns/TYPO3/CMS/Core/ViewHelpers">
+<f:form action="index" method="post" additionalParams="{selectionParams}" hiddenFieldClassName="d-none"
+        class="d-flex align-items-end flex-wrap gap-2 mb-3">
+    <div class="flex-grow-1">
+        <label for="glossary-publish"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.glossary" /></label>
+        <select id="glossary-publish" name="target" class="form-select form-control"
+                data-global-event="change" data-action-submit="$form">
+            <f:for each="{glossaries}" as="glossary">
+                <option value="{glossary.uid}" {f:if(condition: '{glossary.uid} == {selectedGlossary.uid}', then: 'selected')}>{glossary.title} (#{glossary.uid})<f:if condition="{glossary.source_language} && {glossary.target_language}"> · {glossary.source_language} → {glossary.target_language}</f:if><f:if condition="{glossary.is_global}"> · <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.global" /></f:if> · <f:translate key="{glossary.statusLabel}" /></option>
+            </f:for>
+        </select>
+    </div>
+    <f:if condition="{viewName} == 'glossaries'">
+        <f:if condition="{editGlossary}">
+            <f:variable name="editGlossaryLabel" value="{f:translate(key: 'LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.settings')}" />
+            <a class="btn btn-default" href="{editGlossary}" title="{editGlossaryLabel}" aria-label="{editGlossaryLabel}">
+                <core:icon identifier="actions-open" size="small" />
+            </a>
+        </f:if>
+        <f:if condition="{newGlossary}"><a class="btn btn-default" href="{newGlossary}"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.create" /></a></f:if>
+    </f:if>
+    <f:if condition="{syncUrl}">
+        <a class="btn {f:if(condition: syncPending, then: 'btn-warning', else: 'btn-default')}" href="{syncUrl}">
+            <core:icon identifier="actions-synchronize" size="small" />
+            <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.synchronize" />
+            <f:if condition="{syncPending}"><span class="visually-hidden"> · <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.pending" /></span></f:if>
+        </a>
+    </f:if>
+    <f:render partial="Glossary/Help" arguments="{topic: 'publish'}" />
+    <noscript>
+        <button type="submit" class="btn btn-default"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.open" /></button>
+    </noscript>
+</f:form>
+</html>
