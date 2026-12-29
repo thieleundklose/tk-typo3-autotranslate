@@ -480,7 +480,7 @@ final class ManagedGlossaryTest extends FunctionalTestCase
                     ->withQueryParams(['site' => 'main', 'action' => 'save'])->withParsedBody([
                     'doSave' => 1, '_savedok' => 1,
                     'data' => [
-                        'site' => [1 => ['identifier' => 'main', 'languages' => '0,1,2']],
+                        'site' => [1 => ['identifier' => 'main', 'languages' => '0,1,2', 'baseVariants' => '', 'errorHandling' => '']],
                         'site_language' => $rows,
                     ],
                 ]);
@@ -507,6 +507,13 @@ final class ManagedGlossaryTest extends FunctionalTestCase
                 self::assertSame('french', $saved[2][DeepLTerminologyStore::SITE_LANGUAGE_FIELD]);
 
                 $body = $saveRequest->getParsedBody();
+                $withVariant = $body;
+                $withVariant['data']['site'][1]['baseVariants'] = 'NEW123';
+                $variant = ['base' => 'https://preview.example.test/', 'condition' => 'applicationContext == "Production"'];
+                $withVariant['data']['site_base_variant']['NEW123'] = $variant;
+                $middleware->process($saveRequest->withParsedBody($withVariant), $handler);
+                self::assertSame([$variant], $sites->getAllSites(false)['main']->getConfiguration()['baseVariants']);
+
                 $pool = $this->getConnectionPool();
                 (new TerminologyRepository($pool))->publish(12, [[
                     'source_language' => 'en', 'target_language' => 'de', 'source_term' => 'Service', 'target_term' => 'Support',
@@ -527,6 +534,7 @@ final class ManagedGlossaryTest extends FunctionalTestCase
                 $middleware->process($saveRequest->withParsedBody($body), $handler);
                 $saved = $sites->getAllSites(false)['main']->getConfiguration()['languages'];
                 self::assertSame(['one', 'two', 'three', 'four', 'german'], $saved[1][$field]);
+                self::assertSame([], $sites->getAllSites(false)['main']->getConfiguration()['baseVariants'] ?? []);
 
                 $body['data']['site_language'][1][DeepLTerminologyStore::SITE_LANGUAGE_FIELD] = '';
                 $middleware->process($saveRequest->withParsedBody($body), $handler);

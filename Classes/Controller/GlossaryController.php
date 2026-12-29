@@ -520,6 +520,11 @@ final class GlossaryController extends ActionController
         }
         $this->view->assignMultiple($variables);
         $module = GeneralUtility::makeInstance(ModuleTemplate::class);
+        $moduleView = $module->getView();
+        $moduleView->setPartialRootPaths(array_merge(
+            $moduleView->getPartialRootPaths(),
+            ['EXT:autotranslate/Resources/Private/Legacy/Partials']
+        ));
         $module->getPageRenderer()->loadRequireJsModule('TYPO3/CMS/Autotranslate/GlossaryHelpLegacy');
         $this->configureHeader($module, $arguments, $variables['views'] ?? []);
         $module->setContent($this->view->render());

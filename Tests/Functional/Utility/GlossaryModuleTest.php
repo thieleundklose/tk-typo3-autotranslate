@@ -227,6 +227,10 @@ final class GlossaryModuleTest extends FunctionalTestCase
     private function menuLinks(string $html, string $active): array
     {
         self::assertSame(1, preg_match('/<select[^>]*name="autotranslateGlossaryView"[^>]*>.*?<\/select>/s', $html, $menu));
+        if ((new Typo3Version())->getMajorVersion() < 12) {
+            self::assertStringContainsString('aria-label="View"', $menu[0]);
+            self::assertDoesNotMatchRegularExpression('/\bView\s*<select[^>]*name="autotranslateGlossaryView"/s', $html);
+        }
         self::assertStringContainsString('data-global-event="change" data-action-navigate="$value"', $menu[0]);
         self::assertSame(3, preg_match_all('/<option value="([^"]+)"([^>]*)>([^<]+)<\/option>/', $menu[0], $options, PREG_SET_ORDER));
         self::assertSame(['Glossaries', 'Synchronization', 'Effective terminology'], array_column($options, 3));

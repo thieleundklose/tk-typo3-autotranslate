@@ -66,15 +66,20 @@ final class SiteGlossarySelection implements MiddlewareInterface
             return $handler->handle($request);
         }
 
-        // TYPO3 merges by YAML list position, including language rows that are collapsed in the form.
         $field = DeepLTerminologyStore::SITE_LANGUAGE_FIELD;
-        $candidate = $siteFields + $persisted;
+        // The glossary check uses a Site object. Only overlay fields it needs from the raw form.
+        // TYPO3 resolves unrelated inline row IDs, such as base variants, when it saves the form.
+        $glossarySiteFields = array_fill_keys([
+            'autotranslateGlossaryMode', 'autotranslateUseDeeplGlossary', 'autotranslateGlobalGlossaries', 'deeplAuthKey',
+        ], true);
+        $glossaryLanguageFields = array_fill_keys(['languageId', 'locale', 'enabled', 'deeplSourceLang', 'deeplTargetLang', $field], true);
+        $candidate = array_intersect_key($siteFields, $glossarySiteFields) + $persisted;
         $candidate['languages'] = [];
         $hasFullSelection = false;
         $columns = null;
         foreach (array_values(GeneralUtility::trimExplode(',', $languageRows, true)) as $index => $row) {
             $currentLanguage = $persisted['languages'][$row] ?? [];
-            $candidateLanguage = ($languages[$row] ?? []) + $currentLanguage;
+            $candidateLanguage = array_intersect_key($languages[$row] ?? [], $glossaryLanguageFields) + $currentLanguage;
             if ($candidateLanguage !== []) {
                 if (str_starts_with((string)$row, 'NEW') && (int)($candidateLanguage['languageId'] ?? 0) === PHP_INT_MAX) {
                     $candidateLanguage['languageId'] = PHP_INT_MAX - $index;
@@ -83,6 +88,7 @@ final class SiteGlossarySelection implements MiddlewareInterface
                 $hasFullSelection = $hasFullSelection || count(DeepLTerminologyStore::selectedIds($candidateLanguage[$field] ?? null))
                     >= DeepLTerminologyStore::MAX_TRANSLATION_GLOSSARIES;
             }
+            // TYPO3 merges by YAML list position, including language rows that are collapsed in the form.
             $language = $languages[$row] ?? null;
             $previous = $stored[$index][$field] ?? null;
             if ($language === null) {
