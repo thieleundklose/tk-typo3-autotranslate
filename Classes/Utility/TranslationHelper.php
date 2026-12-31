@@ -17,6 +17,7 @@ declare(strict_types=1);
 
 namespace ThieleUndKlose\Autotranslate\Utility;
 
+use TYPO3\CMS\Core\Cache\CacheManager;
 use TYPO3\CMS\Core\Configuration\ExtensionConfiguration;
 use TYPO3\CMS\Core\Context\Context;
 use TYPO3\CMS\Core\Exception\SiteNotFoundException;
@@ -25,6 +26,7 @@ use TYPO3\CMS\Core\Site\Entity\Site;
 use TYPO3\CMS\Core\Site\SiteFinder;
 use TYPO3\CMS\Core\Utility\ExtensionManagementUtility;
 use TYPO3\CMS\Core\Utility\GeneralUtility;
+use TYPO3\CMS\Core\Utility\RootlineUtility;
 
 class TranslationHelper
 {
@@ -33,6 +35,15 @@ class TranslationHelper
     const COLUMN_TRANSLATEABLE_EXCLUDE_EVALS = ['int'];
     const COLUMNS_TRANSLATEABLE_GROUP_TEXTFIELD = 1;
     const COLUMNS_TRANSLATEABLE_GROUP_FILEREFERENCE = 2;
+
+    public static function clearRuntimeRootlines(): void
+    {
+        if (method_exists(RootlineUtility::class, 'purgeCaches')) {
+            RootlineUtility::purgeCaches();
+            return;
+        }
+        GeneralUtility::makeInstance(CacheManager::class)->getCache('runtime')->flushByTag(RootlineUtility::RUNTIME_CACHE_TAG);
+    }
 
     /**
      * Later, the tables can be dynamically expanded.
@@ -512,11 +523,11 @@ class TranslationHelper
     /**
      * Receive api key by page from site configuration.
      *
-     * @param int|null $pageId
-     * @return string|null
+     * @param array<string, Site>|null $sitesOverride Sites available for fallback resolution
+     * @return array{key: string|null, source: string|null}
      * @throws SiteNotFoundException
      */
-    public static function apiKey(?int $pageId = null, ?Site $siteOverride = null): array
+    public static function apiKey(?int $pageId = null, ?Site $siteOverride = null, ?array $sitesOverride = null): array
     {
         $siteFinder = GeneralUtility::makeInstance(SiteFinder::class);
 
@@ -562,7 +573,7 @@ class TranslationHelper
         }
 
         // get first apiKey from site configuration
-        $sites = $siteFinder->getAllSites();
+        $sites = $sitesOverride ?? $siteFinder->getAllSites();
         foreach ($sites as $site) {
             if ($siteOverride !== null && $site->getRootPageId() === $siteOverride->getRootPageId()) {
                 $site = $siteOverride;

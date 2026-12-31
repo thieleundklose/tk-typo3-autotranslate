@@ -767,6 +767,34 @@ final class GlossaryModuleTest extends FunctionalTestCase
         self::assertNull((new TerminologyRepository($pool))->find(10));
     }
 
+    public function testDeletingGlossaryStorageRequiresPublicationScope(): void
+    {
+        $this->createEditorFixture();
+        $pool = $this->getConnectionPool();
+        $pool->getConnectionForTable('pages')->insert('pages', [
+            'uid' => 3, 'pid' => 1, 'title' => 'Glossaries', 'doktype' => 254, 'perms_everybody' => 31,
+        ]);
+        $table = TerminologyRepository::GLOSSARY;
+        $pool->getConnectionForTable($table)->update($table, ['pid' => 3, 'is_global' => 1], ['uid' => 10]);
+        $pool->getConnectionForTable(TerminologyRepository::ENTRY)->update(TerminologyRepository::ENTRY, ['pid' => 3], ['glossary' => 10]);
+        $this->writeEditorSite(2, '10');
+        $repository = new TerminologyRepository($pool);
+
+        foreach ([4 => 'requires publication rights', 3 => 'outside your publication scope'] as $userId => $message) {
+            $pool->getConnectionForTable('be_groups')->update('be_groups', [
+                'tables_modify' => 'pages,' . $table . ',' . TerminologyRepository::ENTRY,
+            ], ['uid' => $userId]);
+            $this->selectEditor($userId);
+            $handler = GeneralUtility::makeInstance(DataHandler::class);
+            $handler->start([], ['pages' => [3 => ['delete' => 1]]]);
+            $handler->process_cmdmap();
+
+            self::assertStringContainsString($message, implode(' ', $handler->errorLog));
+            self::assertNotNull(Records::getRecord('pages', 3));
+            self::assertNotNull($repository->find(10));
+        }
+    }
+
     public function testGlossaryEditorMayChangeDraftVisibilityAndPublisherMayChangePublishedVisibilityWithinScope(): void
     {
         $this->createEditorFixture();

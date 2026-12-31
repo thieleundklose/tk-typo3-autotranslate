@@ -104,7 +104,7 @@ final class TerminologyResolver
         foreach ($effective as $values) {
             if (count($values) > 1) {
                 $conflicts = array_values($values);
-                throw new \RuntimeException(sprintf(
+                throw new ConflictingGlossaryEntries(sprintf(
                     'Conflicting glossary entries for "%s" (%s → %s) in glossaries %s.',
                     $conflicts[0]['source'],
                     $sourceLanguage,

@@ -1,6 +1,17 @@
 <?php
 defined('TYPO3') or die();
 
+$GLOBALS['TYPO3_CONF_VARS']['SYS']['formEngine']['nodeRegistry'][1743411230] = [
+    'nodeName' => 'autotranslateOriginalSiteIdentifier',
+    'priority' => 40,
+    'class' => \ThieleUndKlose\Autotranslate\UserFunction\FormEngine\OriginalSiteIdentifier::class,
+];
+
+$GLOBALS['TYPO3_CONF_VARS']['SYS']['formEngine']['formDataGroup']['siteConfiguration']
+    [\ThieleUndKlose\Autotranslate\UserFunction\FormEngine\SiteConfigurationRevisionData::class] = [
+        'before' => [\TYPO3\CMS\Backend\Form\FormDataProvider\SiteDatabaseEditRow::class],
+    ];
+
 $GLOBALS['TYPO3_CONF_VARS']['SYS']['formEngine']['formDataGroup']['siteConfiguration']
     [\ThieleUndKlose\Autotranslate\UserFunction\FormEngine\SiteLanguageGlossaryData::class] = [
         'depends' => [\TYPO3\CMS\Backend\Form\FormDataProvider\SiteDatabaseEditRow::class],
@@ -15,6 +26,10 @@ $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['proc
     \ThieleUndKlose\Autotranslate\Hooks\GlossaryDataHandler::class;
 $GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass']['autotranslateGlossary'] =
     \ThieleUndKlose\Autotranslate\Hooks\GlossaryDataHandler::class;
+$GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['processCmdmapClass']['autotranslateGlossaryPageMove'] =
+    \ThieleUndKlose\Autotranslate\Hooks\GlossaryPageMove::class;
+$GLOBALS['TYPO3_CONF_VARS']['SC_OPTIONS']['t3lib/class.t3lib_tcemain.php']['moveRecordClass']['autotranslateGlossaryPageMove'] =
+    \ThieleUndKlose\Autotranslate\Hooks\GlossaryPageMove::class;
 $GLOBALS['TYPO3_CONF_VARS']['LOG']['ThieleUndKlose']['Autotranslate']['Command']['BatchTranslation']['writerConfiguration'] = [
     \Psr\Log\LogLevel::INFO => [
         \TYPO3\CMS\Core\Log\Writer\DatabaseWriter::class => [

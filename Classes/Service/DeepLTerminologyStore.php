@@ -22,9 +22,13 @@ final class DeepLTerminologyStore
 
     private const TABLE = 'tx_autotranslate_glossary_resource';
     private const REPLACEMENTS = 'autotranslate.deeplGlossaryReplacement';
+    private const PENDING_CREATIONS = 'autotranslate.deeplSiteGlossaryCreations';
 
     private ConnectionPool $pool;
     private RequestFactory $requests;
+
+    /** Original bindings and newly created resources for the current site change. */
+    private ?array $preparation = null;
 
     public function __construct(ConnectionPool $pool, RequestFactory $requests)
     {
@@ -139,10 +143,10 @@ final class DeepLTerminologyStore
         }
     }
 
-    public function glossariesForPair(string $apiKey, string $source, string $target): array
+    public function glossariesForPair(string $apiKey, string $source, string $target, ?array $inventory = null): array
     {
         $pairs = $this->translationPairs($source, $target);
-        return array_filter($this->inventory($apiKey), fn (array $glossary): bool =>
+        return array_filter($inventory ?? $this->inventory($apiKey), fn (array $glossary): bool =>
             $this->matchingDictionary($glossary, $pairs) !== null
         );
     }
@@ -406,7 +410,214 @@ final class DeepLTerminologyStore
         });
     }
 
-    /** The optional check receives the glossary ID (null when new) and the dictionary's language pair. */
+    /** The caller holds the publication lock until publication and any cleanup have finished. */
+    public function withPublicationPreparation(callable $publish): array
+    {
+        $published = false;
+        return $this->withPreparation(static function () use ($publish, &$published): array {
+            $result = $publish();
+            $published = true;
+            return $result;
+        }, static function () use (&$published): bool {
+            return $published;
+        }, [], false);
+    }
+
+    /** The caller holds the publication lock until the site change and any cleanup have finished. */
+    public function withSitePreparation(callable $change, callable $persisted)
+    {
+        return $this->withPreparation($change, $persisted);
+    }
+
+    private function withPreparation(callable $change, callable $persisted, array $ignore = [], bool $restoreReusedBindings = true)
+    {
+        $this->preparation = [
+            'bindings' => [], 'verified' => [], 'created' => [], 'createdIds' => [], 'uncertain' => [],
+            'ignore' => $ignore, 'restoreReusedBindings' => $restoreReusedBindings,
+        ];
+        $failure = null;
+        try {
+            return $change();
+        } catch (\Throwable $error) {
+            $failure = $error;
+            throw $error;
+        } finally {
+            $preparation = $this->preparation;
+            $this->preparation = null;
+            try {
+                $result = $persisted();
+                if (is_array($result)) {
+                    $this->finishPartialRename($preparation, $result);
+                } elseif ($result) {
+                    $this->forgetConfirmedSiteCreations($preparation);
+                } elseif ($preparation['bindings'] !== [] || $preparation['created'] !== [] || $preparation['uncertain'] !== []) {
+                    $this->rollBackSitePreparation($preparation, []);
+                }
+            } catch (\Throwable $error) {
+                $message = $failure === null ? '' : $failure->getMessage() . ' ';
+                throw new \RuntimeException($message . $error->getMessage(), 0, $failure ?? $error);
+            }
+        }
+    }
+
+    private function finishPartialRename(array $preparation, array $rename): void
+    {
+        try {
+            $plan = $rename['plan']();
+            $this->rollBackSitePreparation($preparation, $plan['retainedBindings']);
+            $prepared = false;
+            $this->withPreparation(static function () use ($plan, $preparation, &$prepared): void {
+                $plan['prepare']($preparation['verified']);
+                $prepared = true;
+            }, static function () use (&$prepared): bool {
+                return $prepared;
+            }, array_fill_keys(array_column($preparation['created'], 2), true));
+        } catch (\Throwable $error) {
+            $rename['revert']();
+            $this->rollBackSitePreparation($preparation, []);
+            throw new \RuntimeException('The site rename was reverted because its DeepL glossaries could not be prepared. ' . $error->getMessage(), 0, $error);
+        }
+        $this->forgetConfirmedSiteCreations($preparation);
+    }
+
+    private function forgetConfirmedSiteCreations(array $preparation): void
+    {
+        foreach ($preparation['created'] as [$apiKey, , $name]) {
+            if (isset($this->pendingSiteCreations($apiKey)[$name])) {
+                $this->setPendingSiteCreation($apiKey, $name, false);
+            }
+        }
+    }
+
+    private function rollBackSitePreparation(array $preparation, array $retainedBindings): void
+    {
+        $connection = $this->pool->getConnectionForTable(self::TABLE);
+        $bindings = array_diff_key($preparation['bindings'], array_fill_keys($retainedBindings, true));
+        $connection->transactional(function () use ($connection, $bindings): void {
+            foreach ($bindings as $fingerprint => $original) {
+                $criteria = ['fingerprint' => $fingerprint];
+                $connection->delete(self::TABLE, $criteria);
+                if ($original !== false) {
+                    $connection->insert(self::TABLE, $original);
+                }
+            }
+        });
+
+        $remaining = [];
+        foreach (array_reverse($preparation['created']) as [$apiKey, $id, $name]) {
+            if (!isset($this->pendingSiteCreations($apiKey)[$name])) {
+                continue;
+            }
+            if ($connection->count('*', self::TABLE, ['remote_id' => $id]) !== 0) {
+                continue;
+            }
+            try {
+                $this->request($apiKey, 'DELETE', '/' . rawurlencode($id), null, true);
+                $this->setPendingSiteCreation($apiKey, $name, false);
+            } catch (\RuntimeException | \JsonException $error) {
+                $remaining[] = $id;
+            }
+        }
+        foreach ($preparation['uncertain'] as $apiKey => $attempted) {
+            // Earlier pending work is reconciled before a new POST, outside this rollback.
+            $names = array_intersect_key($this->pendingSiteCreations($apiKey), $attempted);
+            $this->reconcileSiteCreations($apiKey, $names);
+        }
+        if ($remaining !== []) {
+            throw new \RuntimeException(sprintf(
+                'DeepL could not clean up the new glossaries from the failed site change: %s.',
+                implode(', ', $remaining)
+            ));
+        }
+    }
+
+    private function pendingSiteCreations(string $apiKey): array
+    {
+        return GeneralUtility::makeInstance(Registry::class)->get(self::PENDING_CREATIONS, hash('sha256', $apiKey), []);
+    }
+
+    /** @param bool|string $pending Whether the POST is pending, or the confirmed glossary ID. */
+    private function setPendingSiteCreation(string $apiKey, string $name, $pending): void
+    {
+        $names = $this->pendingSiteCreations($apiKey);
+        if ($pending) {
+            $names[$name] = $pending;
+        } else {
+            unset($names[$name]);
+        }
+        GeneralUtility::makeInstance(Registry::class)->set(self::PENDING_CREATIONS, hash('sha256', $apiKey), $names);
+    }
+
+    private function reconcileSiteCreations(string $apiKey, array $names): bool
+    {
+        if ($names === []) {
+            return false;
+        }
+        // Only POSTs with an unknown outcome need an inventory lookup.
+        if (in_array(true, $names, true)) {
+            foreach ($this->inventory($apiKey) as $id => $glossary) {
+                $name = $glossary['name'] ?? '';
+                if (($names[$name] ?? null) === true && is_string($id) && $id !== '') {
+                    $this->setPendingSiteCreation($apiKey, $name, $id);
+                    $names[$name] = $id;
+                }
+            }
+        }
+        $removed = false;
+        $connection = $this->pool->getConnectionForTable(self::TABLE);
+        foreach ($names as $name => $id) {
+            if (!is_string($id)) {
+                continue;
+            }
+            // Another request may have adopted the glossary since the failed cleanup.
+            if ($connection->count('*', self::TABLE, ['remote_id' => $id]) === 0
+                && !$this->isLinkedToWebVision($id) && $this->replacementBlock($id) === '') {
+                $this->request($apiKey, 'DELETE', '/' . rawurlencode($id), null, true);
+                $removed = true;
+            }
+            $this->setPendingSiteCreation($apiKey, $name, false);
+        }
+        return $removed;
+    }
+
+    private function createForPreparation(string $apiKey, string $name, array $dictionary, array $inventory): array
+    {
+        if ($this->preparation === null) {
+            return $this->request($apiKey, 'POST', '', [
+                'name' => $name, 'dictionaries' => [$dictionary],
+            ], false, count($inventory));
+        }
+
+        // A unique name lets cleanup identify this POST even if DeepL never returns its glossary ID.
+        $this->setPendingSiteCreation($apiKey, $name, true);
+        $this->preparation['uncertain'][$apiKey][$name] = true;
+        try {
+            $glossary = $this->request($apiKey, 'POST', '', [
+                'name' => $name, 'dictionaries' => [$dictionary],
+            ], false, count($inventory));
+        } catch (\RuntimeException $error) {
+            $status = $error->getCode();
+            if ($status >= 400 && $status < 500 && $status !== 408) {
+                $this->setPendingSiteCreation($apiKey, $name, false);
+                unset($this->preparation['uncertain'][$apiKey][$name]);
+            }
+            throw $error;
+        }
+
+        $id = $glossary['glossary_id'] ?? '';
+        if (($glossary['name'] ?? '') === $name && is_string($id) && $id !== '' && !isset($inventory[$id])) {
+            $this->preparation['created'][] = [$apiKey, $id, $name];
+            $this->preparation['createdIds'][$apiKey][$id] = true;
+            $this->setPendingSiteCreation($apiKey, $name, $id);
+            unset($this->preparation['uncertain'][$apiKey][$name]);
+        }
+        return $glossary;
+    }
+
+    /**
+     * The optional check receives the glossary ID (null when new) and the dictionary's language pair.
+     * Tracked operations hold the publication lock through creation and cleanup.
+     */
     public function prepare(string $apiKey, Terminology $terms, ?callable $checkId = null): string
     {
         $name = 'AutoTranslate ' . $this->fingerprint($apiKey, $terms);
@@ -416,9 +627,7 @@ final class DeepLTerminologyStore
             if ($remote !== []) {
                 $comparison = $this->compare($apiKey, $remote, $terms);
                 if ($comparison['matches']) {
-                    if ($checkId !== null) {
-                        $checkId($stored, $comparison['pair']);
-                    }
+                    $this->checkPreparedBinding($apiKey, $terms, $comparison['pair'], $stored, $stored, $checkId);
                     $this->bind($apiKey, $terms, $stored, $comparison['pair']);
                     return $stored;
                 }
@@ -442,17 +651,19 @@ final class DeepLTerminologyStore
                 throw new \RuntimeException('The DeepL dictionary differs from this publication. Compare and synchronize it in the Glossaries module.');
             }
             $pair = $comparison['pair'];
-            if ($checkId !== null) {
-                $checkId($glossary['glossary_id'], $pair);
-            }
+            $this->checkPreparedBinding($apiKey, $terms, $pair, $glossary['glossary_id'], $stored, $checkId);
         } else {
-            if ($checkId !== null) {
-                $checkId(null, $pair);
+            $this->checkPreparedBinding($apiKey, $terms, $pair, null, $stored, $checkId);
+            $dictionary = $this->payload($terms);
+            if ($this->preparation !== null) {
+                $ignore = array_fill_keys(array_column($this->preparation['created'], 2), true) + $this->preparation['ignore'];
+                $pending = array_diff_key($this->pendingSiteCreations($apiKey), $ignore);
+                if ($this->reconcileSiteCreations($apiKey, $pending)) {
+                    $inventory = $this->inventory($apiKey);
+                }
+                $name .= ' ' . bin2hex(random_bytes(16));
             }
-            $glossary = $this->request($apiKey, 'POST', '', [
-                'name' => $name,
-                'dictionaries' => [$this->payload($terms)],
-            ], false, count($inventory));
+            $glossary = $this->createForPreparation($apiKey, $name, $dictionary, $inventory);
             if (($glossary['name'] ?? '') !== $name || ($glossary['ready'] ?? true) === false
                 || (int)($this->dictionary($glossary, $this->pair($terms))['entry_count'] ?? -1) !== count($terms->entries)
             ) {
@@ -462,6 +673,26 @@ final class DeepLTerminologyStore
         $id = $glossary['glossary_id'] ?? '';
         $this->bind($apiKey, $terms, $id, $pair);
         return $id;
+    }
+
+    private function checkPreparedBinding(string $apiKey, Terminology $terms, array $pair, ?string $id, string $previousId, ?callable $checkId): void
+    {
+        $fingerprint = $this->fingerprint($apiKey, $terms, $pair['target_lang']);
+        if ($fingerprint !== $this->contextFingerprint($apiKey, $terms)) {
+            // Keep a different shared binding when a regional dictionary falls back to the base pair.
+            // If preparation started from the shared binding, it may recover that same missing resource.
+            $sharedId = $this->pool->getConnectionForTable(self::TABLE)->select(
+                ['remote_id'], self::TABLE, ['fingerprint' => $fingerprint]
+            )->fetchOne();
+            if ($sharedId !== false && $sharedId !== '' && $sharedId !== $id && $sharedId !== $previousId) {
+                throw new \RuntimeException(
+                    'This language variant would replace a shared DeepL dictionary. Compare and synchronize it in the Glossaries module first.'
+                );
+            }
+        }
+        if ($checkId !== null) {
+            $checkId($id, $pair);
+        }
     }
 
     public function compare(string $apiKey, array $glossary, Terminology $terms): array
@@ -612,15 +843,31 @@ final class DeepLTerminologyStore
         }
         $connection = $this->pool->getConnectionForTable(self::TABLE);
         $criteria = ['fingerprint' => $this->fingerprint($apiKey, $terms, $pair['target_lang'])];
+        $exact = $this->contextFingerprint($apiKey, $terms);
+        if ($this->preparation !== null) {
+            $restoreBinding = $this->preparation['restoreReusedBindings'] || isset($this->preparation['createdIds'][$apiKey][$id]);
+            foreach (array_unique([$criteria['fingerprint'], $exact]) as $fingerprint) {
+                if ($restoreBinding) {
+                    $this->preparation['bindings'][$fingerprint] ??= $connection->select(
+                        ['*'], self::TABLE, ['fingerprint' => $fingerprint]
+                    )->fetchAssociative();
+                } else {
+                    // A publication keeps bindings to reused glossaries even if a later combination fails.
+                    unset($this->preparation['bindings'][$fingerprint]);
+                }
+            }
+        }
         $data = ['remote_id' => $id, 'dictionary_checksum' => $this->dictionaryChecksum($terms)] + array_map('strtolower', $pair);
         if ($connection->count('*', self::TABLE, $criteria) === 0) {
             $connection->insert(self::TABLE, $criteria + $data);
         } else {
             $connection->update(self::TABLE, $data, $criteria);
         }
-        $exact = $this->contextFingerprint($apiKey, $terms);
         if ($exact !== $criteria['fingerprint']) {
             $connection->delete(self::TABLE, ['fingerprint' => $exact]);
+        }
+        if ($this->preparation !== null) {
+            $this->preparation['verified'][$exact] = $id;
         }
     }
 

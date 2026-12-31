@@ -41,9 +41,12 @@ final class TerminologyRepository
     }
 
     /** @return array<int, array> */
-    public function glossaries(array $pageIds, array $glossaryIds = []): array
+    public function glossaries(array $pageIds, array $glossaryIds = [], bool $includeHidden = false): array
     {
         $query = $this->pool->getQueryBuilderForTable(self::GLOSSARY);
+        if ($includeHidden) {
+            $query->getRestrictions()->removeAll()->add(GeneralUtility::makeInstance(DeletedRestriction::class));
+        }
         $conditions = [];
         if ($pageIds !== []) {
             $conditions[] = $query->expr()->in('pid', $query->createNamedParameter($pageIds, Connection::PARAM_INT_ARRAY));

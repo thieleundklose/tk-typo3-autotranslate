@@ -15,6 +15,10 @@ $configuredSite = isset($_REQUEST['site'])
     : null;
 $siteConfiguration = $configuredSite !== null ? $configuredSite->getConfiguration() : null;
 
+$GLOBALS['SiteConfiguration']['site']['columns']['identifier']['config']['fieldWizard']['autotranslateOriginalSiteIdentifier'] = [
+    'renderType' => 'autotranslateOriginalSiteIdentifier',
+];
+
 $palettes = [];
 
 $usesCustomProvider = TranslationProviderFactory::usesCustomProvider();

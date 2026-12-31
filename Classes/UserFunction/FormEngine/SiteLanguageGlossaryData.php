@@ -37,11 +37,11 @@ final class SiteLanguageGlossaryData implements FormDataProviderInterface
     }
 
     /** @param int|string|null $rootPageId */
-    public static function siteByRootPage($rootPageId): Site
+    public static function siteByRootPage($rootPageId, ?SiteFinder $siteFinder = null): Site
     {
         if (is_string($rootPageId) && str_contains($rootPageId, '%env(') && class_exists(EnvPlaceholderProcessor::class)) {
             $rootPageId = GeneralUtility::makeInstance(EnvPlaceholderProcessor::class)->process($rootPageId);
         }
-        return GeneralUtility::makeInstance(SiteFinder::class)->getSiteByRootPageId((int)$rootPageId);
+        return ($siteFinder ?? GeneralUtility::makeInstance(SiteFinder::class))->getSiteByRootPageId((int)$rootPageId);
     }
 }
