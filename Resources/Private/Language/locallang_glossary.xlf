@@ -106,6 +106,7 @@
             <trans-unit id="terms.restorationPending"><source>The restoration of the original DeepL glossary is pending.</source></trans-unit>
             <trans-unit id="terms.replacementRejected"><source>DeepL rejected the saved entries. Correct the terms before resuming the replacement, or restore the original glossary.</source></trans-unit>
             <trans-unit id="terms.restoreOriginal"><source>Restore original DeepL glossary</source></trans-unit>
+            <trans-unit id="sync.restorationComplete"><source>The previous DeepL dictionary was restored. Compare the entries again before publishing.</source></trans-unit>
             <trans-unit id="terms.restorationComplete"><source>The original dictionaries were restored under a new DeepL glossary ID. Reconnect any WebVision records and other applications that use the old ID.</source></trans-unit>
             <trans-unit id="terms.remoteMissing"><source>At least one linked DeepL glossary is missing from this account. Publish again or choose an existing DeepL glossary to compare.</source></trans-unit>
             <trans-unit id="terms.republish"><source>Publish glossary again</source></trans-unit>

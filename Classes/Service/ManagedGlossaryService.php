@@ -82,7 +82,7 @@ final class ManagedGlossaryService
         return $this->merge($site, $this->layers($site, $pageId), $targetLanguageId, $sourceLanguage, $targetLanguage);
     }
 
-    /** @return array{scopes: int, combinations: int, entries: int} */
+    /** @return array{scopes: int, combinations: int, entries: int, restored?: bool} */
     public function publish(
         int $glossaryId,
         bool $dryRun = false,
@@ -91,8 +91,13 @@ final class ManagedGlossaryService
     ): array {
         $lock = $this->acquirePublicationLock();
         try {
-            if (!$dryRun && $synchronization === [] && !TranslationProviderFactory::usesCustomProvider()) {
-                return $this->deepL->withPublicationPreparation(fn (): array => $this->publishWithLock($glossaryId, false, [], $editor));
+            // Replacing a WebVision glossary already has its own recovery workflow.
+            if (!$dryRun && empty($synchronization['replaceWebVision']) && empty($synchronization['resumeReplacement'])
+                && !TranslationProviderFactory::usesCustomProvider()) {
+                return $this->deepL->withPublicationPreparation(
+                    fn (): array => $this->publishWithLock($glossaryId, false, $synchronization, $editor),
+                    $synchronization['remoteId'] ?? null
+                );
             }
             return $this->publishWithLock($glossaryId, $dryRun, $synchronization, $editor);
         } finally {
@@ -115,6 +120,11 @@ final class ManagedGlossaryService
         }
         [$terms, $inferredLanguagePair, $published] = $this->publicationTerms($glossaryId, $publishedOnly);
         $plan = $this->publicationPlan($glossaryId, $terms, $published, !$dryRun && !TranslationProviderFactory::usesCustomProvider());
+        $result = [
+            'scopes' => $plan['scopes'],
+            'combinations' => count($plan['combinations']),
+            'entries' => count($terms),
+        ];
         if ($editor !== null) {
             $this->assertPlanPermission($editor, $plan);
         }
@@ -132,6 +142,7 @@ final class ManagedGlossaryService
             );
         }
         if (!$dryRun) {
+            $publishTerms = $publishedOnly ? null : fn () => $this->repository->publish($glossaryId, $terms, $inferredLanguagePair);
             if ($resumeReplacement && !isset($plan['combinations'][$synchronization['combination']])) {
                 $this->deepL->forgetReplacement($synchronization['apiKey'], $glossaryId);
                 throw new \RuntimeException('DeepL replacement completed. The draft has changed. Compare the current entries before publishing.');
@@ -140,7 +151,11 @@ final class ManagedGlossaryService
                 if ($this->deepL->pendingReplacement($synchronization['apiKey'], $glossaryId) !== null) {
                     throw new \RuntimeException('Finish the pending DeepL replacement first.');
                 }
-                $this->reviewSynchronization($glossaryId, $published, $plan, $synchronization, $editor);
+                [$glossary, $comparison] = $this->reviewSynchronization($glossaryId, $published, $plan, $synchronization, $editor);
+                if ($comparison['restorationPending']
+                    && $this->deepL->resumeSynchronizationRestoration($synchronization['apiKey'], $glossary, $comparison)) {
+                    return $result + ['restored' => true];
+                }
             }
             foreach (($publishedOnly ? [] : $plan['combinations']) as $key => [$provider, $terminology, $profileKey]) {
                 if ($key !== ($synchronization['combination'] ?? '')) {
@@ -167,21 +182,18 @@ final class ManagedGlossaryService
                 if ($comparison['replaceWebVision']) {
                     $this->deepL->replaceWebVisionGlossary($apiKey, $glossaryId, $glossary, $dictionary, $comparison);
                 } else {
-                    $this->deepL->synchronize($apiKey, $glossary, $dictionary, $comparison);
+                    $this->deepL->synchronize($apiKey, $glossary, $dictionary, $comparison, $publishTerms);
+                    $publishTerms = null;
                 }
             }
-            if (!$publishedOnly) {
-                $this->repository->publish($glossaryId, $terms, $inferredLanguagePair);
+            if ($publishTerms !== null) {
+                $publishTerms();
             }
             if ($resumeReplacement || !empty($comparison['replaceWebVision'])) {
                 $this->deepL->forgetReplacement($synchronization['apiKey'], $glossaryId);
             }
         }
-        return [
-            'scopes' => $plan['scopes'],
-            'combinations' => count($plan['combinations']),
-            'entries' => count($terms),
-        ];
+        return $result;
     }
 
     public function restoreDeepLGlossary(int $glossaryId, string $apiKey): void
@@ -272,6 +284,12 @@ final class ManagedGlossaryService
         }
         $comparison = $this->deepL->compare($apiKey, $glossary, $terms);
         $comparison['replaceWebVision'] = $this->deepL->isLinkedToWebVision($glossary['glossary_id']);
+        $comparison['restorationPending'] = $this->deepL->hasPendingSynchronizationRestoration($glossary['glossary_id'], $comparison['pair']);
+        if ($comparison['restorationPending'] && !$comparison['replaceWebVision']) {
+            // Recover the previously authorized change before evaluating a new publication.
+            $comparison['blocked'] = '';
+            return $comparison;
+        }
         if ($comparison['blocked'] === '') {
             $comparison['blocked'] = $this->deepL->synchronizationBlock($glossary['glossary_id'], $terms, $plan['active'], $comparison);
         }

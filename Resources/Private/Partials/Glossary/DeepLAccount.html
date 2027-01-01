@@ -79,6 +79,9 @@
                         <f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.replaceWebVision" />
                     </button>
                 </f:then>
+                <f:else if="{deepLComparison.restorationPending}">
+                    <button class="btn btn-primary" name="operation" value="deepl-sync"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:terms.restoreOriginal" /></button>
+                </f:else>
                 <f:else if="!{canPublish}">
                     <button class="btn btn-primary" name="operation" value="deepl-sync"><f:translate key="LLL:EXT:autotranslate/Resources/Private/Language/locallang_glossary.xlf:sync.synchronizePublished" /></button>
                 </f:else>

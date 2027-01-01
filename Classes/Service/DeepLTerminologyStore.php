@@ -22,6 +22,7 @@ final class DeepLTerminologyStore
 
     private const TABLE = 'tx_autotranslate_glossary_resource';
     private const REPLACEMENTS = 'autotranslate.deeplGlossaryReplacement';
+    private const SYNCHRONIZATION_RESTORATIONS = 'autotranslate.deeplSynchronizationRestorations';
     private const PENDING_CREATIONS = 'autotranslate.deeplSiteGlossaryCreations';
 
     private ConnectionPool $pool;
@@ -411,7 +412,7 @@ final class DeepLTerminologyStore
     }
 
     /** The caller holds the publication lock until publication and any cleanup have finished. */
-    public function withPublicationPreparation(callable $publish): array
+    public function withPublicationPreparation(callable $publish, ?string $selectedGlossaryId = null): array
     {
         $published = false;
         return $this->withPreparation(static function () use ($publish, &$published): array {
@@ -420,7 +421,7 @@ final class DeepLTerminologyStore
             return $result;
         }, static function () use (&$published): bool {
             return $published;
-        }, [], false);
+        }, [], false, $selectedGlossaryId);
     }
 
     /** The caller holds the publication lock until the site change and any cleanup have finished. */
@@ -429,11 +430,12 @@ final class DeepLTerminologyStore
         return $this->withPreparation($change, $persisted);
     }
 
-    private function withPreparation(callable $change, callable $persisted, array $ignore = [], bool $restoreReusedBindings = true)
-    {
+    private function withPreparation(
+        callable $change, callable $persisted, array $ignore = [], bool $restoreReusedBindings = true, ?string $selectedGlossaryId = null
+    ) {
         $this->preparation = [
             'bindings' => [], 'verified' => [], 'created' => [], 'createdIds' => [], 'uncertain' => [],
-            'ignore' => $ignore, 'restoreReusedBindings' => $restoreReusedBindings,
+            'ignore' => $ignore, 'restoreReusedBindings' => $restoreReusedBindings, 'selectedGlossaryId' => $selectedGlossaryId,
         ];
         $failure = null;
         try {
@@ -521,7 +523,7 @@ final class DeepLTerminologyStore
         foreach ($preparation['uncertain'] as $apiKey => $attempted) {
             // Earlier pending work is reconciled before a new POST, outside this rollback.
             $names = array_intersect_key($this->pendingSiteCreations($apiKey), $attempted);
-            $this->reconcileSiteCreations($apiKey, $names);
+            $this->reconcileSiteCreations($apiKey, $names, $preparation['selectedGlossaryId']);
         }
         if ($remaining !== []) {
             throw new \RuntimeException(sprintf(
@@ -548,7 +550,7 @@ final class DeepLTerminologyStore
         GeneralUtility::makeInstance(Registry::class)->set(self::PENDING_CREATIONS, hash('sha256', $apiKey), $names);
     }
 
-    private function reconcileSiteCreations(string $apiKey, array $names): bool
+    private function reconcileSiteCreations(string $apiKey, array $names, ?string $selectedGlossaryId): bool
     {
         if ($names === []) {
             return false;
@@ -557,7 +559,7 @@ final class DeepLTerminologyStore
         if (in_array(true, $names, true)) {
             foreach ($this->inventory($apiKey) as $id => $glossary) {
                 $name = $glossary['name'] ?? '';
-                if (($names[$name] ?? null) === true && is_string($id) && $id !== '') {
+                if (($names[$name] ?? null) === true && is_string($id) && $id !== '' && $id !== $selectedGlossaryId) {
                     $this->setPendingSiteCreation($apiKey, $name, $id);
                     $names[$name] = $id;
                 }
@@ -566,7 +568,7 @@ final class DeepLTerminologyStore
         $removed = false;
         $connection = $this->pool->getConnectionForTable(self::TABLE);
         foreach ($names as $name => $id) {
-            if (!is_string($id)) {
+            if (!is_string($id) || $id === $selectedGlossaryId) {
                 continue;
             }
             // Another request may have adopted the glossary since the failed cleanup.
@@ -605,7 +607,8 @@ final class DeepLTerminologyStore
         }
 
         $id = $glossary['glossary_id'] ?? '';
-        if (($glossary['name'] ?? '') === $name && is_string($id) && $id !== '' && !isset($inventory[$id])) {
+        if (($glossary['name'] ?? '') === $name && is_string($id) && $id !== '' && !isset($inventory[$id])
+            && $id !== $this->preparation['selectedGlossaryId']) {
             $this->preparation['created'][] = [$apiKey, $id, $name];
             $this->preparation['createdIds'][$apiKey][$id] = true;
             $this->setPendingSiteCreation($apiKey, $name, $id);
@@ -658,7 +661,7 @@ final class DeepLTerminologyStore
             if ($this->preparation !== null) {
                 $ignore = array_fill_keys(array_column($this->preparation['created'], 2), true) + $this->preparation['ignore'];
                 $pending = array_diff_key($this->pendingSiteCreations($apiKey), $ignore);
-                if ($this->reconcileSiteCreations($apiKey, $pending)) {
+                if ($this->reconcileSiteCreations($apiKey, $pending, $this->preparation['selectedGlossaryId'])) {
                     $inventory = $this->inventory($apiKey);
                 }
                 $name .= ' ' . bin2hex(random_bytes(16));
@@ -717,11 +720,9 @@ final class DeepLTerminologyStore
             }
         }
         $local = $this->entryMap($this->tsv($terms));
-        $remote = [];
         $id = $glossary['glossary_id'];
-        if ($dictionary !== null) {
-            $remote = $this->entryMap($this->dictionaryEntries($apiKey, $id, $pair));
-        }
+        $previousEntries = $dictionary === null ? null : $this->dictionaryEntries($apiKey, $id, $pair);
+        $remote = $previousEntries === null ? [] : $this->entryMap($previousEntries);
         $differences = [];
         foreach (array_diff_assoc($local, $remote) + array_diff_key($remote, $local) as $source => $value) {
             $differences[] = ['source' => $source, 'local' => $local[$source] ?? '', 'remote' => $remote[$source] ?? ''];
@@ -729,6 +730,7 @@ final class DeepLTerminologyStore
         return [
             'matches' => $dictionary !== null && $local === $remote,
             'exists' => $dictionary !== null,
+            'previousEntries' => $previousEntries,
             'differences' => $differences,
             'pair' => $pair,
             'blocked' => $blocked,
@@ -794,26 +796,140 @@ final class DeepLTerminologyStore
         );
     }
 
+    public function hasPendingSynchronizationRestoration(string $id, array $pair): bool
+    {
+        return $this->pendingSynchronizationRestoration($id, $pair) !== null;
+    }
+
+    private function pendingSynchronizationRestoration(string $id, array $pair): ?array
+    {
+        return GeneralUtility::makeInstance(Registry::class)->get(
+            self::SYNCHRONIZATION_RESTORATIONS, $this->synchronizationRestorationKey($id, $pair)
+        );
+    }
+
+    private function synchronizationRestorationKey(string $id, array $pair): string
+    {
+        return hash('sha256', $id . ':' . $this->pairKey($pair));
+    }
+
+    /** Caller holds the publication lock and has confirmed the selected glossary and dictionary. */
+    public function resumeSynchronizationRestoration(string $apiKey, array $glossary, array $comparison): bool
+    {
+        $id = $glossary['glossary_id'];
+        $pair = $comparison['pair'];
+        $pending = $this->pendingSynchronizationRestoration($id, $pair);
+        if ($pending === null) {
+            return false;
+        }
+        $current = $comparison['previousEntries'];
+        $previous = $pending['entries'];
+        if ($this->synchronizationEntriesRevision($current) !== $this->synchronizationEntriesRevision($previous)) {
+            if ($this->synchronizationEntriesRevision($current) !== $pending['appliedRevision']) {
+                throw new \RuntimeException('The DeepL dictionary changed again while restoration was pending. The backup has been kept.');
+            }
+            $this->restoreSynchronizedDictionary($apiKey, $id, $pair, $previous);
+        }
+        GeneralUtility::makeInstance(Registry::class)->remove(
+            self::SYNCHRONIZATION_RESTORATIONS, $this->synchronizationRestorationKey($id, $pair)
+        );
+        return true;
+    }
+
+    private function synchronizationEntriesRevision(?string $entries): ?string
+    {
+        return $entries === null ? null : hash('sha256', serialize($this->entryMap($entries)));
+    }
+
     /** Caller holds the publication lock and has revalidated the comparison and references. */
-    public function synchronize(string $apiKey, array $glossary, Terminology $terms, array $comparison): void
+    public function synchronize(
+        string $apiKey, array $glossary, Terminology $terms, array $comparison, ?callable $publish = null
+    ): void
     {
         $this->assertCompatibleComparison($comparison);
         $id = $glossary['glossary_id'];
         $pair = $comparison['pair'];
+        if ($this->hasPendingSynchronizationRestoration($id, $pair)) {
+            throw new \RuntimeException('Restore the previous DeepL dictionary before synchronizing again.');
+        }
+        $registry = GeneralUtility::makeInstance(Registry::class);
+        $key = $this->synchronizationRestorationKey($id, $pair);
+        $backup = null;
+        $backupSaved = false;
         if (!$comparison['matches']) {
-            $result = $this->request($apiKey, 'PUT', '/' . rawurlencode($id) . '/dictionaries', $this->payload($terms, $pair));
-            if ((int)($this->dictionary(['dictionaries' => [$result]], $pair)['entry_count'] ?? -1) !== count($terms->entries)
-            ) {
+            $payload = $this->payload($terms, $pair);
+            $backup = [
+                'entries' => $comparison['previousEntries'],
+                'appliedRevision' => $this->synchronizationEntriesRevision($payload['entries']),
+            ];
+            if ($publish !== null) {
+                // Refuse to change DeepL until a failed local publication can be recovered.
+                $registry->set(self::SYNCHRONIZATION_RESTORATIONS, $key, $backup);
+                $backupSaved = true;
+            }
+            try {
+                $result = $this->request($apiKey, 'PUT', '/' . rawurlencode($id) . '/dictionaries', $payload);
+            } catch (\RuntimeException $error) {
+                $status = $error->getCode();
+                if ($backupSaved && $status >= 400 && $status < 500 && $status !== 408) {
+                    $registry->remove(self::SYNCHRONIZATION_RESTORATIONS, $key);
+                }
+                throw $error;
+            }
+            if ((int)($this->dictionary(['dictionaries' => [$result]], $pair)['entry_count'] ?? -1) !== count($terms->entries)) {
                 throw new \RuntimeException('DeepL has not confirmed the synchronized dictionary. Compare the entries again.');
             }
         }
 
-        // A previous PUT may already have changed the entries before its response was lost.
-        $connection = $this->pool->getConnectionForTable(self::TABLE);
-        $connection->transactional(function () use ($apiKey, $terms, $id, $pair): void {
-            $this->removeStaleBindings($id, $pair, $terms);
-            $this->bind($apiKey, $terms, $id, $pair);
-        });
+        try {
+            // Keep the selected dictionary's bindings and the published terms in the same local transaction.
+            $connection = $this->pool->getConnectionForTable(self::TABLE);
+            $connection->transactional(function () use ($apiKey, $terms, $id, $pair, $publish, $registry, $key, $backupSaved): void {
+                $this->removeStaleBindings($id, $pair, $terms);
+                $this->bind($apiKey, $terms, $id, $pair);
+                if ($publish !== null) {
+                    $publish();
+                }
+                if ($backupSaved) {
+                    $registry->remove(self::SYNCHRONIZATION_RESTORATIONS, $key);
+                }
+            });
+        } catch (\Throwable $error) {
+            if ($backup !== null) {
+                try {
+                    if (!$backupSaved) {
+                        $registry->set(self::SYNCHRONIZATION_RESTORATIONS, $key, $backup);
+                    }
+                    $this->restoreSynchronizedDictionary($apiKey, $id, $pair, $comparison['previousEntries']);
+                    $registry->remove(self::SYNCHRONIZATION_RESTORATIONS, $key);
+                } catch (\Throwable $restoreError) {
+                    throw new \RuntimeException(
+                        $error->getMessage() . ' DeepL could not restore the previous dictionary. Compare the glossary and confirm restoration to retry. ' . $restoreError->getMessage(),
+                        0,
+                        $error
+                    );
+                }
+            }
+            throw $error;
+        }
+    }
+
+    private function restoreSynchronizedDictionary(string $apiKey, string $id, array $pair, ?string $previousEntries): void
+    {
+        $path = '/' . rawurlencode($id) . '/dictionaries';
+        if ($previousEntries === null) {
+            $this->request($apiKey, 'DELETE', $path . '?' . http_build_query($pair), null, true);
+            $glossary = $this->glossary($apiKey, $id);
+            if ($glossary === null || $this->dictionary($glossary, $pair) !== null) {
+                throw new \RuntimeException('DeepL has not confirmed the removal of the added dictionary from the selected glossary.');
+            }
+            return;
+        }
+        $result = $this->request($apiKey, 'PUT', $path, $pair + ['entries_format' => 'tsv', 'entries' => $previousEntries]);
+        if ((int)($this->dictionary(['dictionaries' => [$result]], $pair)['entry_count'] ?? -1) !== count($this->entryMap($previousEntries))
+            || $this->entryMap($this->dictionaryEntries($apiKey, $id, $pair)) !== $this->entryMap($previousEntries)) {
+            throw new \RuntimeException('DeepL has not confirmed the restored dictionary.');
+        }
     }
 
     private function removeStaleBindings(string $id, array $pair, Terminology $terms): void

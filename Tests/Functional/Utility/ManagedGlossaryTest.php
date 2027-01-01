@@ -3099,11 +3099,141 @@ final class ManagedGlossaryTest extends FunctionalTestCase
         $this->assertPublicationRollback(true, true);
     }
 
-    private function assertPublicationRollback(bool $earlierPending, bool $timeout): void
+    public function testSynchronizeAndPublishRollsBackNewAuxiliaryGlossariesOnQuotaError(): void
     {
+        $this->assertPublicationRollback(false, false, true);
+    }
+
+    public function testSynchronizeAndPublishPreservesSelectedGlossaryWhenTheUpdateFails(): void
+    {
+        $this->assertPublicationRollback(false, false, true, true);
+    }
+
+    public function testSynchronizeAndPublishRestoresSelectedGlossaryAfterLocalWriteFails(): void
+    {
+        $this->assertPublicationRollback(false, false, true, true, true);
+    }
+
+    public function testSynchronizeAndPublishRemovesOnlyTheAddedDictionaryAfterLocalWriteFails(): void
+    {
+        $this->assertAddedDictionaryRestoration(204, true);
+    }
+
+    public function testSynchronizeAndPublishConfirmsAnAlreadyRemovedDictionaryOnAnExistingGlossary(): void
+    {
+        $this->assertAddedDictionaryRestoration(404, true);
+    }
+
+    public function testSynchronizeAndPublishKeepsRestorationPendingWhenTheGlossaryIsMissing(): void
+    {
+        $this->assertAddedDictionaryRestoration(404, false);
+    }
+
+    private function assertAddedDictionaryRestoration(int $deleteStatus, bool $glossaryExists): void
+    {
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->expects(self::exactly(3))->method('request')->willReturnCallback(static function (
+            string $uri, string $method
+        ) use ($deleteStatus, $glossaryExists): Response {
+            if ($method === 'PUT') {
+                self::assertStringEndsWith('/existing/dictionaries', $uri);
+                return new Response(200, [], '{"source_lang":"en","target_lang":"fr","entry_count":1}');
+            }
+            if ($method === 'GET') {
+                self::assertStringEndsWith('/existing', $uri);
+                return $glossaryExists
+                    ? new Response(200, [], '{"glossary_id":"existing","dictionaries":[{"source_lang":"en","target_lang":"de"}]}')
+                    : new Response(404);
+            }
+            self::assertSame('DELETE', $method);
+            self::assertStringEndsWith('/existing/dictionaries?source_lang=en&target_lang=fr', $uri);
+            return new Response($deleteStatus);
+        });
+        $store = new DeepLTerminologyStore($this->getConnectionPool(), $requests);
+        $service = $this->setUpGlossaries(null, $store);
+        $glossary = [
+            'glossary_id' => 'existing', 'name' => 'Existing glossary',
+            'dictionaries' => [['source_lang' => 'en', 'target_lang' => 'de', 'entry_count' => 1]],
+        ];
+        $terms = new Terminology('EN', 'FR', [['source' => 'Service', 'target' => 'Assistance']]);
+        $lock = $service->acquirePublicationLock();
+        try {
+            $comparison = $store->compare('example:fx', $glossary, $terms);
+            try {
+                $store->synchronize('example:fx', $glossary, $terms, $comparison, static function (): void {
+                    throw new \RuntimeException('Local publication failed.');
+                });
+                self::fail('Expected publication to fail.');
+            } catch (\RuntimeException $error) {
+                self::assertStringContainsString('Local publication failed.', $error->getMessage());
+                if (!$glossaryExists) {
+                    self::assertStringContainsString('DeepL has not confirmed the removal', $error->getMessage());
+                }
+            }
+            self::assertSame('', $store->boundId('example:fx', $terms));
+            self::assertSame(!$glossaryExists, $store->hasPendingSynchronizationRestoration(
+                'existing', ['source_lang' => 'en', 'target_lang' => 'fr']
+            ));
+        } finally {
+            $lock->release();
+        }
+    }
+
+    public function testSynchronizeAndPublishDoesNotUpdateDeepLWhenTheBackupCannotBeSaved(): void
+    {
+        $requests = $this->createMock(RequestFactory::class);
+        $requests->expects(self::once())->method('request')->willReturnCallback(static function (
+            string $uri, string $method
+        ): Response {
+            self::assertSame('GET', $method);
+            self::assertStringContainsString('/existing/entries?', $uri);
+            return new Response(200, [], json_encode(['dictionaries' => [[
+                'source_lang' => 'en', 'target_lang' => 'de', 'entries_format' => 'tsv', 'entries' => "Service\tOriginal",
+            ]]], JSON_THROW_ON_ERROR));
+        });
+        $pool = $this->getConnectionPool();
+        $store = new DeepLTerminologyStore($pool, $requests);
+        $service = $this->setUpGlossaries(null, $store);
+        $pool->getConnectionForTable('sys_registry')->executeStatement(
+            "CREATE TRIGGER reject_test_registry BEFORE INSERT ON sys_registry "
+            . "WHEN NEW.entry_namespace = 'autotranslate.deeplSynchronizationRestorations' "
+            . "BEGIN SELECT RAISE(ABORT, 'Test restoration registry failure'); END"
+        );
+        $glossary = [
+            'glossary_id' => 'existing', 'name' => 'Existing glossary',
+            'dictionaries' => [['source_lang' => 'en', 'target_lang' => 'de', 'entry_count' => 1]],
+        ];
+        $terms = new Terminology('EN', 'DE', [['source' => 'Service', 'target' => 'Support']]);
+        $lock = $service->acquirePublicationLock();
+        try {
+            $comparison = $store->compare('example:fx', $glossary, $terms);
+            try {
+                $store->synchronize('example:fx', $glossary, $terms, $comparison, static function (): void {
+                    self::fail('Publication must stop before updating DeepL.');
+                });
+                self::fail('Expected saving the original dictionary to fail.');
+            } catch (\Exception $error) {
+                self::assertStringContainsString('Test restoration registry failure', $error->getMessage());
+            }
+            self::assertFalse($store->hasPendingSynchronizationRestoration('existing', $comparison['pair']));
+            self::assertSame('', $store->boundId('example:fx', $terms));
+        } finally {
+            $lock->release();
+        }
+    }
+
+    public function testSynchronizeAndPublishKeepsFailedRestorationPendingUntilDeepLRecovers(): void
+    {
+        $this->assertPublicationRollback(false, false, true, true, true, true);
+    }
+
+    private function assertPublicationRollback(
+        bool $earlierPending, bool $timeout, bool $synchronize = false, bool $rejectSynchronization = false, bool $rejectLocalPublication = false, bool $retryRestoration = false
+    ): void {
         $inventory = [];
         $deleted = [];
         $nextId = 0;
+        $remainingRestorationFailures = $retryRestoration ? 2 : 0;
         $showEarlierGlossary = false;
         $earlierGlossary = [
             'glossary_id' => 'earlier-id', 'name' => 'previous-site-creation',
@@ -3112,7 +3242,7 @@ final class ManagedGlossaryTest extends FunctionalTestCase
         $requests = $this->createMock(RequestFactory::class);
         $requests->method('request')->willReturnCallback(static function (
             string $uri, string $method, array $options
-        ) use (&$inventory, &$deleted, &$nextId, $earlierPending, $timeout, &$showEarlierGlossary, $earlierGlossary): Response {
+        ) use (&$inventory, &$deleted, &$nextId, $earlierPending, $timeout, &$showEarlierGlossary, $earlierGlossary, $rejectSynchronization, $rejectLocalPublication, &$remainingRestorationFailures): Response {
             if ($method === 'GET') {
                 if ($showEarlierGlossary) {
                     $inventory['earlier-id'] = $earlierGlossary;
@@ -3129,8 +3259,22 @@ final class ManagedGlossaryTest extends FunctionalTestCase
                 unset($inventory[$id]);
                 return new Response(204);
             }
+            if ($method === 'PUT' && $rejectSynchronization) {
+                self::assertStringEndsWith('/reusable/dictionaries', $uri);
+                if (!$rejectLocalPublication) {
+                    return new Response(409);
+                }
+                if ($remainingRestorationFailures > 0 && str_contains($options['json']['entries'], 'Alter Dienst')) {
+                    --$remainingRestorationFailures;
+                    return new Response(503);
+                }
+                $dictionary = array_intersect_key($options['json'], ['source_lang' => true, 'target_lang' => true])
+                    + ['entry_count' => 2] + $options['json'];
+                $inventory['reusable']['dictionaries'] = [$dictionary];
+                return new Response(200, [], json_encode($dictionary, JSON_THROW_ON_ERROR));
+            }
             self::assertSame('POST', $method);
-            if (count($inventory) === 3) {
+            if (!$rejectSynchronization && count($inventory) === 3) {
                 $showEarlierGlossary = $earlierPending;
                 return new Response(456);
             }
@@ -3168,7 +3312,7 @@ final class ManagedGlossaryTest extends FunctionalTestCase
             'name' => 'AutoTranslate ' . $store->fingerprint('example:fx', $terms),
             'dictionaries' => [[
                 'source_lang' => 'en', 'target_lang' => 'de', 'entry_count' => 2,
-                'entries_format' => 'tsv', 'entries' => "Portal\tPortal\nService\tDienst",
+                'entries_format' => 'tsv', 'entries' => $rejectSynchronization ? "Portal\tPortal\nService\tAlter Dienst" : "Portal\tPortal\nService\tDienst",
             ]],
         ];
         $originalInventory = $inventory;
@@ -3183,17 +3327,58 @@ final class ManagedGlossaryTest extends FunctionalTestCase
         if ($earlierPending) {
             $registry->set($namespace, $profile, ['previous-site-creation' => true]);
         }
-
-        try {
-            $service->publish(10);
-            self::fail('Expected the account quota to reject the second new glossary.');
-        } catch (\RuntimeException $error) {
-            self::assertSame($timeout ? 0 : 456, $error->getCode());
+        $selection = [];
+        $previousSelectedBinding = new Terminology('EN', 'DE', [
+            ['source' => 'Portal', 'target' => 'Portal'],
+            ['source' => 'Service', 'target' => 'Alter Dienst'],
+        ]);
+        if ($synchronize) {
+            if ($rejectSynchronization) {
+                $store->synchronize(
+                    'example:fx', $inventory['reusable'], $previousSelectedBinding,
+                    $store->compare('example:fx', $inventory['reusable'], $previousSelectedBinding)
+                );
+            }
+            $combination = $store->contextFingerprint('example:fx', $terms);
+            $comparison = $service->compareDeepL(10, 'example:fx', $combination, $inventory['reusable']);
+            self::assertSame('', $comparison['blocked']);
+            self::assertSame(!$rejectSynchronization, $comparison['matches']);
+            $selection = [
+                'apiKey' => 'example:fx', 'remoteId' => 'reusable',
+                'combination' => $combination, 'fingerprint' => $comparison['fingerprint'],
+            ];
+            $registry->set($namespace, $profile, ['earlier-selected-glossary' => 'reusable']);
         }
-        self::assertNull($pool->getConnectionForTable(TerminologyRepository::GLOSSARY)->select(
+
+        $glossaryConnection = $pool->getConnectionForTable(TerminologyRepository::GLOSSARY);
+        $publishedBefore = null;
+        if ($rejectLocalPublication) {
+            (new TerminologyRepository($pool))->publish(10, array_map(static fn (array $entry): array => [
+                'source_language' => 'en', 'target_language' => 'de',
+                'source_term' => $entry['source'], 'target_term' => $entry['target'],
+            ], $previousSelectedBinding->entries));
+            $publishedBefore = $glossaryConnection->select(
+                ['published_terms'], TerminologyRepository::GLOSSARY, ['uid' => 10]
+            )->fetchOne();
+            $glossaryConnection->executeStatement(
+                "CREATE TRIGGER reject_test_publication BEFORE UPDATE OF published_terms ON tx_autotranslate_glossary "
+                . "WHEN OLD.uid = 10 BEGIN SELECT RAISE(ABORT, 'Test publication storage failure'); END"
+            );
+        }
+        try {
+            $service->publish(10, false, $selection);
+            self::fail('Expected the DeepL operation to fail.');
+        } catch (\Exception $error) {
+            if ($rejectLocalPublication) {
+                self::assertStringContainsString('Test publication storage failure', $error->getMessage());
+            } else {
+                self::assertSame($rejectSynchronization ? 409 : ($timeout ? 0 : 456), $error->getCode());
+            }
+        }
+        self::assertSame($publishedBefore, $glossaryConnection->select(
             ['published_terms'], TerminologyRepository::GLOSSARY, ['uid' => 10]
         )->fetchOne());
-        self::assertSame(['resource-2'], $deleted);
+        self::assertSame($rejectSynchronization ? ['resource-3', 'resource-2'] : ['resource-2'], $deleted);
         if ($earlierPending) {
             if ($showEarlierGlossary) {
                 $inventory['earlier-id'] = $earlierGlossary;
@@ -3201,9 +3386,41 @@ final class ManagedGlossaryTest extends FunctionalTestCase
             $originalInventory['earlier-id'] = $earlierGlossary;
             self::assertSame(['previous-site-creation' => true], $registry->get($namespace, $profile));
         }
+        if ($retryRestoration) {
+            $pair = ['source_lang' => 'en', 'target_lang' => 'de'];
+            self::assertTrue($store->hasPendingSynchronizationRestoration('reusable', $pair));
+            self::assertSame('reusable', $store->getId('example:fx', $previousSelectedBinding));
+            self::assertSame("Portal\tPortal\nService\tDienst", $inventory['reusable']['dictionaries'][0]['entries']);
+            $comparison = $service->compareDeepL(10, 'example:fx', $selection['combination'], $inventory['reusable']);
+            self::assertTrue($comparison['restorationPending']);
+            $selection['fingerprint'] = $comparison['fingerprint'];
+            try {
+                $service->publish(10, false, $selection);
+                self::fail('Expected another DeepL restoration failure.');
+            } catch (\RuntimeException $error) {
+                self::assertSame(503, $error->getCode());
+            }
+            self::assertTrue($store->hasPendingSynchronizationRestoration('reusable', $pair));
+            self::assertTrue($service->publish(10, false, $selection)['restored']);
+            self::assertFalse($store->hasPendingSynchronizationRestoration('reusable', $pair));
+            self::assertSame('reusable', $store->getId('example:fx', $previousSelectedBinding));
+            self::assertSame($publishedBefore, $glossaryConnection->select(
+                ['published_terms'], TerminologyRepository::GLOSSARY, ['uid' => 10]
+            )->fetchOne());
+            self::assertSame(3, $nextId);
+        }
         self::assertSame($originalInventory, $inventory);
         self::assertSame($originalBinding, $connection->select(['*'], $table, ['remote_id' => 'resource-1'])->fetchAssociative());
-        self::assertSame('reusable', $store->getId('example:fx', $terms));
+        if ($synchronize) {
+            self::assertSame(['earlier-selected-glossary' => 'reusable'], $registry->get($namespace, $profile));
+            self::assertSame('', $store->boundId('example:fx', $terms));
+            if ($rejectSynchronization) {
+                self::assertSame('reusable', $store->getId('example:fx', $previousSelectedBinding));
+                self::assertSame(0, $connection->count('*', $table, ['remote_id' => 'resource-3']));
+            }
+        } else {
+            self::assertSame('reusable', $store->getId('example:fx', $terms));
+        }
         self::assertSame(0, $connection->count('*', $table, ['remote_id' => 'resource-2']));
     }
 

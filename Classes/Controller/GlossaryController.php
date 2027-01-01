@@ -331,7 +331,10 @@ final class GlossaryController extends ActionController
         ) {
             throw new \RuntimeException('Review the DeepL comparison before confirming synchronization.');
         }
-        $this->glossaries->publish($target, false, $confirmation + ['apiKey' => $apiKey], $editor);
+        $publication = $this->glossaries->publish($target, false, $confirmation + ['apiKey' => $apiKey], $editor);
+        if (!empty($publication['restored'])) {
+            return ['message' => $GLOBALS['LANG']->sL(self::LABELS . 'sync.restorationComplete')];
+        }
         $label = 'terms.syncComplete';
         if (!$variables['canPublish']) {
             $label = 'sync.publishedComplete';
